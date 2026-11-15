@@ -24,9 +24,23 @@ VARIANTS = {
     "no_wavelet": ("hybrid3d", ("--no-wavelet",)),
     "no_adaptive_fusion": ("hybrid3d", ("--no-adaptive-fusion",)),
     "no_acquisition": ("hybrid3d", ("--no-acquisition-conditioning",)),
+    "no_transformer": ("hybrid3d", ("--no-transformer",)),
 }
+DEFAULT_VARIANTS = ("baseline", "full", "no_wavelet", "no_adaptive_fusion", "no_acquisition")
 REMOVAL_FIELDS = {"no_wavelet": "wavelet", "no_adaptive_fusion": "adaptive_fusion",
-                  "no_acquisition": "acquisition_conditioning"}
+                  "no_acquisition": "acquisition_conditioning", "no_transformer": "transformer"}
+ACCURACY_RECIPES = {
+    "reference": {},
+    "small_tumors_only": {"small_tumor_probability": .25},
+    "jitter_only": {"foreground_jitter_fraction": .25},
+    "sampling_only": {"small_tumor_probability": .25, "foreground_jitter_fraction": .25},
+    "loss_only": {"loss": "bce_tversky"},
+    "combined": {"small_tumor_probability": .25, "foreground_jitter_fraction": .25,
+                 "loss": "bce_tversky"},
+    "hard_negatives": {"foreground_probability": .5, "anatomical_background_probability": .2,
+                       "hard_negative_probability": .2},
+}
+DEFAULT_ACCURACY_STAGES = ("reference", "small_tumors_only", "jitter_only", "loss_only", "combined")
 
 
 def powershell_quote(value):
@@ -35,7 +49,7 @@ def powershell_quote(value):
 
 
 def build_plan(reference, manifest, splits, run_root, seeds=(42, 43, 44),
-               variants=tuple(VARIANTS), preset=None, overrides=None,
+               variants=DEFAULT_VARIANTS, preset=None, overrides=None,
                count_parameters=True, python_executable=None, sampling="mixed"):
     """Return parser-validated configurations without opening dataset arrays."""
     seeds, variants, overrides = list(seeds), list(variants), overrides or {}
@@ -145,6 +159,57 @@ def build_plan(reference, manifest, splits, run_root, seeds=(42, 43, 44),
     }
 
 
+def build_accuracy_plan(reference, manifest, splits, run_root, seeds=(42,),
+                        stages=DEFAULT_ACCURACY_STAGES, preset="medium", overrides=None,
+                        count_parameters=True, python_executable=None,
+                        hard_negative_index=None):
+    """Prepare independent accuracy ablations; never mine negatives or train.
+
+    The reference recipe explicitly disables the new sampler controls. Each
+    single-factor stage is compared with this reference at the same update budget.
+    The combined stage is a hypothesis to check after its component ablations.
+    """
+    stages = list(stages)
+    if not stages or len(set(stages)) != len(stages) or any(s not in ACCURACY_RECIPES for s in stages):
+        raise ValueError("Choose each supported accuracy stage at most once.")
+    if "hard_negatives" in stages and not hard_negative_index:
+        raise ValueError("The hard_negatives stage requires an explicitly supplied train-only index.")
+    common = {"loss": "dice_bce", "small_tumor_probability": 0., "small_tumor_max_ml": 5.,
+              "foreground_jitter_fraction": 0., "hard_negative_probability": 0.}
+    common.update(overrides or {})
+    # These controls define the comparator rather than mutable hidden defaults.
+    controlled = {"small_tumor_probability", "foreground_jitter_fraction", "loss",
+                  "hard_negative_probability", "hard_negative_index"}
+    if controlled & set(overrides or {}):
+        raise ValueError("Accuracy-stage mechanisms are set by the named stages; use ordinary build_plan for custom recipes.")
+    experiments = []
+    for stage in stages:
+        stage_overrides = {**common, **ACCURACY_RECIPES[stage]}
+        if stage == "hard_negatives":
+            stage_overrides["hard_negative_index"] = str(hard_negative_index)
+        child = build_plan(reference, manifest, splits, run_root, seeds=seeds,
+                           variants=("full",), preset=preset, overrides=stage_overrides,
+                           count_parameters=count_parameters, python_executable=python_executable,
+                           sampling="mixed")
+        for experiment in child["experiments"]:
+            name = f"{stage}_seed{experiment['seed']}"
+            target = Path(run_root) / name
+            argv = experiment["argv"]
+            argv[argv.index("--run") + 1] = str(target)
+            experiment.update({"name": name, "variant": stage, "run": str(target),
+                               "training_recipe": stage_overrides,
+                               "comparison_reference": f"reference_seed{experiment['seed']}",
+                               "validation_output": str(Path("evaluations") / Path(run_root).name / f"{name}_val")})
+            experiments.append(experiment)
+    return {"schema": "msf-hsat-accuracy-plan-v1", "created": pipeline.now(),
+            "program_version": pipeline.VERSION, "python_executable": python_executable or sys.executable,
+            "pipeline": str(ROOT / "lung_ct_segmentation.py"), "workspace": str(ROOT),
+            "manifest": str(manifest), "splits": str(splits), "run_root": str(run_root),
+            "seeds": list(seeds), "stages": stages, "shared_train_args": common,
+            "note": "Planned accuracy hypotheses only; no mining, inference or training is started. Freeze reporting policy on development data before test evaluation.",
+            "experiments": experiments}
+
+
 def write_plan(plan, output):
     """Write one immutable plan directory. A launcher runs only an explicit name."""
     output = Path(output)
@@ -180,13 +245,16 @@ def write_plan(plan, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference-run", default="runs/hybrid_compact_v2_seed42")
+    parser.add_argument("--reference-run")
     parser.add_argument("--manifest")
     parser.add_argument("--splits")
     parser.add_argument("--output", required=True)
     parser.add_argument("--run-root", default="runs/controlled_v3")
-    parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
-    parser.add_argument("--configs", nargs="+", choices=tuple(VARIANTS), default=list(VARIANTS))
+    parser.add_argument("--seeds", nargs="+", type=int)
+    parser.add_argument("--configs", nargs="+", choices=tuple(VARIANTS))
+    parser.add_argument("--accuracy-upgrade", action="store_true",
+                        help="Prepare independent sampler/loss experiments; default one seed and five stages. Never starts training.")
+    parser.add_argument("--stages", nargs="+", choices=tuple(ACCURACY_RECIPES))
     parser.add_argument("--preset", choices=tuple(pipeline.PRESETS))
     parser.add_argument("--max-epochs", type=int)
     parser.add_argument("--steps-per-epoch", type=int)
@@ -202,7 +270,13 @@ def main(argv=None):
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--skip-parameter-counts", action="store_true")
     args = parser.parse_args(argv)
-    reference_path = Path(args.reference_run) / "resolved_config.json"
+    if not args.accuracy_upgrade and args.stages:
+        parser.error("--stages requires --accuracy-upgrade")
+    if args.accuracy_upgrade and args.configs:
+        parser.error("Use --stages for accuracy recipes, or omit --accuracy-upgrade for --configs.")
+    reference_run = args.reference_run or ("runs/performance_upgrade_medium_seed42" if args.accuracy_upgrade
+                                          else "runs/hybrid_compact_v2_seed42")
+    reference_path = Path(reference_run) / "resolved_config.json"
     reference = pipeline.load_json(reference_path)
     train_args = reference["train_args"]
     manifest_path = args.manifest or train_args["manifest"]
@@ -216,8 +290,18 @@ def main(argv=None):
                  if getattr(args, key) is not None}
     if args.gradient_checkpointing:
         overrides["gradient_checkpointing"] = True
-    plan = build_plan(reference, manifest_path, split_path, args.run_root, args.seeds, args.configs,
-                      args.preset, overrides, not args.skip_parameter_counts, sampling=args.sampling)
+    if args.accuracy_upgrade:
+        # Pass the index only to the hard-negative stage, not to its comparators.
+        overrides.pop("hard_negative_index", None)
+        plan = build_accuracy_plan(reference, manifest_path, split_path, args.run_root,
+                                   seeds=args.seeds or [42], stages=args.stages or DEFAULT_ACCURACY_STAGES,
+                                   preset=args.preset or "medium", overrides=overrides,
+                                   count_parameters=not args.skip_parameter_counts,
+                                   hard_negative_index=args.hard_negative_index)
+    else:
+        plan = build_plan(reference, manifest_path, split_path, args.run_root,
+                          args.seeds or [42, 43, 44], args.configs or DEFAULT_VARIANTS,
+                          args.preset, overrides, not args.skip_parameter_counts, sampling=args.sampling)
     plan.update({"reference_config": str(reference_path),
                  "reference_config_sha256": pipeline.file_digest(reference_path),
                  "source_sha256": pipeline.file_digest(ROOT / "lung_ct_segmentation.py"),

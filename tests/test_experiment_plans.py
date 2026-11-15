@@ -1,7 +1,7 @@
 """Controlled leave-one-out recipes must differ only in intended settings."""
 import unittest
 
-from scripts.plan_experiments import build_plan, powershell_quote
+from scripts.plan_experiments import build_plan, build_accuracy_plan, powershell_quote
 
 
 class ExperimentPlanTests(unittest.TestCase):
@@ -32,6 +32,14 @@ class ExperimentPlanTests(unittest.TestCase):
             self.assertFalse(config[intended])
             self.assertTrue(config["boundary"])
             self.assertTrue(config["deep_supervision"])
+
+    def test_transformer_removal_is_opt_in_and_changes_only_transformer(self):
+        experiments = {e["variant"]: e for e in self.plan(
+            variants=["full", "no_transformer"], seeds=[42])["experiments"]}
+        full = experiments["full"]["model_config"]
+        reduced = experiments["no_transformer"]["model_config"]
+        self.assertEqual({key for key in full if full[key] != reduced[key]}, {"transformer"})
+        self.assertFalse(reduced["transformer"])
 
     def test_baseline_retains_shared_supervision_heads(self):
         baseline = self.plan(variants=["baseline"], seeds=[42])["experiments"][0]["model_config"]
@@ -78,6 +86,53 @@ class ExperimentPlanTests(unittest.TestCase):
 
     def test_literal_powershell_quoting_handles_apostrophes_and_dollars(self):
         self.assertEqual(powershell_quote("D:/User's/$data"), "'D:/User''s/$data'")
+
+    def accuracy_plan(self, **kwargs):
+        return build_accuracy_plan(
+            self.reference, "prepared/nsclc/manifest.json", "splits/main.json",
+            "runs/synthetic-accuracy-plan", count_parameters=False, **kwargs)
+
+    def test_accuracy_defaults_isolate_mechanisms_and_do_not_launch(self):
+        plan = self.accuracy_plan()
+        experiments = {e["variant"]: e for e in plan["experiments"]}
+        self.assertEqual(set(experiments), {
+            "reference", "small_tumors_only", "jitter_only", "loss_only", "combined"})
+        reference = experiments["reference"]["training_recipe"]
+        expected = {
+            "small_tumors_only": {"small_tumor_probability"},
+            "jitter_only": {"foreground_jitter_fraction"},
+            "loss_only": {"loss"},
+            "combined": {"small_tumor_probability", "foreground_jitter_fraction", "loss"}}
+        for name, changed in expected.items():
+            recipe = experiments[name]["training_recipe"]
+            self.assertEqual({key for key in reference if reference[key] != recipe[key]}, changed)
+        for experiment in experiments.values():
+            self.assertEqual(experiment["seed"], 42)
+            self.assertEqual(experiment["patch"], [48, 128, 128])
+            self.assertEqual(experiment["planned_optimizer_updates"], 50000)
+            self.assertEqual(experiment["status"], "planned_not_run")
+            argv = experiment["argv"]
+            self.assertEqual(argv[argv.index("--run") + 1], experiment["run"])
+            self.assertNotIn("--resume", argv)
+            self.assertEqual(experiment["model_config"], experiments["reference"]["model_config"])
+
+    def test_accuracy_hard_negatives_require_explicit_index(self):
+        with self.assertRaisesRegex(ValueError, "train-only index"):
+            self.accuracy_plan(stages=["reference", "hard_negatives"])
+        plan = self.accuracy_plan(stages=["reference", "hard_negatives"],
+                                  hard_negative_index="outputs/train-negatives.json")
+        reference, mined = plan["experiments"]
+        self.assertNotIn("--hard-negative-index", reference["argv"])
+        argv = mined["argv"]
+        self.assertEqual(argv[argv.index("--hard-negative-index") + 1], "outputs/train-negatives.json")
+        self.assertEqual(argv[argv.index("--hard-negative-probability") + 1], "0.2")
+        self.assertEqual(argv[argv.index("--anatomical-background-probability") + 1], "0.2")
+
+    def test_accuracy_overrides_cannot_hide_mechanism_changes(self):
+        with self.assertRaisesRegex(ValueError, "named stages"):
+            self.accuracy_plan(overrides={"loss": "focal_tversky"})
+        with self.assertRaises(ValueError):
+            self.accuracy_plan(stages=["reference", "reference"])
 
 
 if __name__ == "__main__":

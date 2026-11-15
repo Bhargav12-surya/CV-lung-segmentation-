@@ -62,6 +62,7 @@ Module = nn.Module if nn is not None else object
 VERSION = "1.0.0"
 CACHE_SCHEMA = "msf-hsat-cache-v1"
 BANDS = ("LLL", "LLH", "LHL", "LHH", "HLL", "HLH", "HHL", "HHH")
+SEGMENTATION_LOSSES = ("dice_bce", "focal_tversky", "dice_focal_tversky", "bce_tversky")
 LOGGER = logging.getLogger("lung_ct")
 PRESETS = {
     "compact": {"patch": (32, 96, 96), "widths": (16, 32, 64, 128, 192)},
@@ -969,7 +970,8 @@ class PatchDataset(Dataset):
     """
     def __init__(self, records, base, stats, patch, channels, samples, seed, epoch,
                  foreground_probability=.5, augment=True, max_open_cases=2, metadata_control="normal",
-                 anatomical_background_probability=0., hard_negative_probability=0., hard_negatives=None):
+                 anatomical_background_probability=0., hard_negative_probability=0., hard_negatives=None,
+                 small_tumor_probability=0., small_tumor_max_ml=5., foreground_jitter_fraction=0.):
         self.records, self.base, self.stats = records, str(base), stats
         self.patch, self.channels, self.samples = tuple(patch), channels, samples
         self.seed, self.epoch, self.foreground_probability = seed, epoch, foreground_probability
@@ -978,9 +980,49 @@ class PatchDataset(Dataset):
         self.anatomical_probability = anatomical_background_probability
         self.hard_probability = hard_negative_probability
         self.hard_negatives = hard_negatives or {}
+        self.small_tumor_probability = small_tumor_probability
+        self.small_tumor_max_ml = small_tumor_max_ml
+        self.foreground_jitter_fraction = foreground_jitter_fraction
         probabilities = (foreground_probability, anatomical_background_probability, hard_negative_probability)
         if any(not math.isfinite(p) or p < 0 for p in probabilities) or sum(probabilities) > 1 + 1e-9:
             raise UserError("Sampling probabilities must be finite, nonnegative, and sum to at most one.")
+        if not math.isfinite(small_tumor_probability) or not 0 <= small_tumor_probability <= 1:
+            raise UserError("Small-tumor probability must be finite and in [0,1].")
+        if not math.isfinite(small_tumor_max_ml) or small_tumor_max_ml <= 0:
+            raise UserError("Small-tumor volume cutoff must be finite and positive.")
+        if not math.isfinite(foreground_jitter_fraction) or not 0 <= foreground_jitter_fraction < .5:
+            raise UserError("Foreground jitter fraction must be finite and in [0,0.5).")
+        # The caller supplies its training records. Group duplicate series before
+        # stratification, so acquiring more series cannot increase patient weight.
+        # A patient is small only when ALL positive reference volumes are small.
+        by_patient = OrderedDict()
+        for selected, record in enumerate(records):
+            try:
+                volume = float(record["reference_volume_ml"])
+                if not math.isfinite(volume) or volume < 0:
+                    raise ValueError("invalid volume")
+                patient = record["patient_id"]
+            except (KeyError, TypeError, ValueError):
+                if small_tumor_probability:
+                    raise UserError("Small-tumor sampling requires finite nonnegative reference_volume_ml "
+                                    "and patient_id on every training record.") from None
+                continue  # Preserve legacy caches that did not record target volume.
+            entry = by_patient.setdefault(patient, {"volume": 0., "indices": []})
+            entry["volume"] = max(entry["volume"], volume)
+            if volume > 0:
+                entry["indices"].append(selected)
+        self._small_patient_ids = {patient for patient, entry in by_patient.items()
+                                   if entry["indices"] and entry["volume"] < small_tumor_max_ml}
+        self._small_patient_groups = [tuple(entry["indices"]) for patient, entry in by_patient.items()
+                                      if patient in self._small_patient_ids]
+        self._non_small_patient_groups = [tuple(entry["indices"]) for patient, entry in by_patient.items()
+                                          if entry["indices"] and patient not in self._small_patient_ids]
+        if small_tumor_probability and not self._small_patient_groups:
+            raise UserError("Small-tumor sampling is enabled but no positive training patients are below "
+                            "the small-tumor volume cutoff.")
+        if small_tumor_probability and not self._non_small_patient_groups:
+            LOGGER.warning("All positive training patients are small: requested non-small foreground "
+                           "draws will use the small stratum and log a sampling fallback.")
         self._open = OrderedDict()
         self._q = []
         for r in records:
@@ -1005,7 +1047,25 @@ class PatchDataset(Dataset):
 
     def __getitem__(self, index):
         rng = indexed_rng(self.seed, self.epoch, index)
-        selected = int(rng.integers(len(self.records)))
+        route_draw, stratum_fallback = None, False
+        if self.small_tumor_probability:
+            # Only foreground routes change patient exposure. Background routes
+            # retain uniform-record selection, including anatomical/hard negatives.
+            route_draw = rng.random()
+            if route_draw < self.foreground_probability:
+                choose_small = rng.random() < self.small_tumor_probability
+                groups = self._small_patient_groups if choose_small else self._non_small_patient_groups
+                if not groups:
+                    groups = self._small_patient_groups
+                    stratum_fallback = True
+                patient_records = groups[int(rng.integers(len(groups)))]
+                selected = int(patient_records[int(rng.integers(len(patient_records)))])
+            else:
+                selected = int(rng.integers(len(self.records)))
+        else:
+            # No additional RNG draws: old experiments and resumed runs retain
+            # their exact patient/crop/augmentation sequence when disabled.
+            selected = int(rng.integers(len(self.records)))
         if selected not in self._open:
             directory, metadata = cache_path(self.base, self.records[selected])
             arrays = {key: np.load(directory / f"{key}.npy", mmap_mode="r", allow_pickle=False)
@@ -1033,16 +1093,19 @@ class PatchDataset(Dataset):
                         value._mmap.close()
         self._open.move_to_end(selected)
         a = self._open[selected]
-        kind, fallback = "uniform", False
+        kind, fallback = "uniform", stratum_fallback
+        if route_draw is not None and route_draw < self.foreground_probability and not len(a["fg_indices"]):
+            raise UserError("Size-stratified foreground sampling selected a positive training record "
+                            "with an empty foreground cache; audit the prepared data.")
         if not self.anatomical_probability and not self.hard_probability:
             # Preserve the exact old RNG sequence when new sampling is disabled.
-            if len(a["fg_indices"]) and rng.random() < self.foreground_probability:
+            if len(a["fg_indices"]) and (route_draw if route_draw is not None else rng.random()) < self.foreground_probability:
                 kind = "foreground"
                 center = np.asarray(np.unravel_index(int(rng.choice(a["fg_indices"])), a["mask"].shape))
             else:
                 center = np.asarray([rng.integers(n) for n in a["hu"].shape])
         else:
-            draw = rng.random()
+            draw = route_draw if route_draw is not None else rng.random()
             if draw < self.foreground_probability and len(a["fg_indices"]):
                 kind = "foreground"
                 center = np.asarray(np.unravel_index(int(rng.choice(a["fg_indices"])), a["mask"].shape))
@@ -1062,6 +1125,17 @@ class PatchDataset(Dataset):
                 if fallback:
                     kind = "uniform_fallback"
         start = center - np.asarray(self.patch) // 2
+        if kind == "foreground" and self.foreground_jitter_fraction:
+            # Move the crop, not the image/label pair. Clipped bounds retain the
+            # selected tumor voxel even for even/odd or one-voxel patch axes.
+            # Existing spatial augmentation can subsequently alter occupancy;
+            # contains_foreground below measures that actual transformed patch.
+            half = np.asarray(self.patch) // 2
+            limit = np.floor(np.asarray(self.patch) * self.foreground_jitter_fraction).astype(int)
+            negative = np.minimum(limit, np.asarray(self.patch) - 1 - half)
+            positive = np.minimum(limit, half)
+            start += np.asarray([rng.integers(-int(lo), int(hi) + 1)
+                                 for lo, hi in zip(negative, positive)])
         hu = extract_patch(a["hu"], start, self.patch, -1024.)
         mask = extract_patch(a["mask"], start, self.patch)
         band = extract_patch(a["boundary"], start, self.patch)
@@ -1076,7 +1150,10 @@ class PatchDataset(Dataset):
                 "boundary": torch.from_numpy(band[None].astype(np.float32)),
                 "q": torch.from_numpy(q), "sampling_kind": kind,
                 "sampling_fallback": fallback, "contains_foreground": bool(mask.any()),
-                "foreground_fraction": float(mask.mean())}
+                "foreground_fraction": float(mask.mean()),
+                "patient_id": self.records[selected].get("patient_id", self.records[selected]["case_id"]),
+                "small_tumor_sample": kind == "foreground" and self.records[selected].get("patient_id") in self._small_patient_ids,
+                "small_tumor_stratum_fallback": stratum_fallback}
 
     def background_center(self, arrays, candidates, rng):
         """Try bounded training-background centres; never silently promise negatives."""
@@ -1587,8 +1664,21 @@ def focal_tversky_loss(logits, target, alpha=0.7, beta=0.3, gamma=4/3, eps=1e-5)
     return loss.mean()
 
 
+def validate_loss_parameters(loss_type, alpha, beta, gamma):
+    if loss_type not in SEGMENTATION_LOSSES:
+        raise UserError(f"Unknown segmentation loss: {loss_type!r}.")
+    if any(not math.isfinite(float(value)) or value <= 0 for value in (alpha, beta, gamma)):
+        raise UserError("Tversky alpha, beta, and focal gamma must be finite and positive.")
+
+
 def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3):
-    """Per-example foreground loss supporting dice_bce, focal_tversky, and dice_focal_tversky."""
+    """Per-example loss; bce_tversky retains dense supervision on empty patches.
+
+    bce_tversky is mean BCE + (1 - TI), without a focal exponent. Alpha weights
+    false positives and beta weights false negatives. Legacy objectives are
+    unchanged, including their original focal exponent convention.
+    """
+    validate_loss_parameters(loss_type, alpha, beta, gamma)
     logits, target = logits.float(), target.float()
     if logits.shape != target.shape:
         raise UserError(f"Loss grids disagree: {logits.shape} versus {target.shape}")
@@ -1610,6 +1700,8 @@ def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3,
         main = ft.mean()
     elif loss_type == "dice_focal_tversky":
         main = (dice + ft).mean()
+    elif loss_type == "bce_tversky":
+        main = (bce + 1.0 - ti).mean()
     else:
         main = (dice + bce).mean()
     return main, dice.mean(), bce.mean()
@@ -2242,6 +2334,17 @@ def validate_train_args(args):
         raise UserError("Foreground, anatomical-background, and hard-negative probabilities must sum to at most 1.")
     if getattr(args, "hard_negative_probability", 0.) and not getattr(args, "hard_negative_index", None):
         raise UserError("--hard-negative-probability requires a train-only --hard-negative-index.")
+    small_probability = getattr(args, "small_tumor_probability", 0.)
+    small_max = getattr(args, "small_tumor_max_ml", 5.)
+    jitter = getattr(args, "foreground_jitter_fraction", 0.)
+    if not math.isfinite(small_probability) or not 0 <= small_probability <= 1:
+        raise UserError("--small-tumor-probability must be finite and between zero and one.")
+    if not math.isfinite(small_max) or small_max <= 0:
+        raise UserError("--small-tumor-max-ml must be finite and positive.")
+    if not math.isfinite(jitter) or not 0 <= jitter < .5:
+        raise UserError("--foreground-jitter-fraction must be finite and in [0, 0.5).")
+    validate_loss_parameters(getattr(args, "loss", "dice_bce"), getattr(args, "loss_alpha", .7),
+                             getattr(args, "loss_beta", .3), getattr(args, "loss_gamma", 4/3))
     if getattr(args, "preflight_only", False) and args.resume:
         raise UserError("Preflight-only is a new allocation diagnostic; do not combine it with --resume.")
     if args.lr <= 0 or args.weight_decay < 0 or args.lambda_ds < 0 or args.lambda_boundary < 0:
@@ -2278,7 +2381,9 @@ def train_command(args):
         # Missing fields in legacy checkpoints mean old sampling, never the
         # current CLI's new settings. Explicit recipe changes require a new run.
         for key, default in (("anatomical_background_probability", 0.), ("hard_negative_probability", 0.),
-                             ("hard_negative_index", None), ("preflight_only", False)):
+                             ("hard_negative_index", None), ("preflight_only", False),
+                             ("small_tumor_probability", 0.), ("small_tumor_max_ml", 5.),
+                             ("foreground_jitter_fraction", 0.)):
             if key not in resume["train_args"]:
                 flag = "--" + key.replace("_", "-")
                 if flag in args._provided and getattr(args, key) != default:
@@ -2334,7 +2439,10 @@ def train_command(args):
                 if args.preflight or args.preset == "auto" or getattr(args, "preflight_only", False):
                     LOGGER.info("Preflight: %s, patch=%s, batch=%s", preset, patch, args.batch_size)
                     probe_data = PatchDataset(train_records, base, stats, patch, candidate.channels,
-                        args.batch_size, args.seed, 0, foreground_probability=1., augment=False)
+                        args.batch_size, args.seed, 0, foreground_probability=1., augment=False,
+                        small_tumor_probability=getattr(args, "small_tumor_probability", 0.),
+                        small_tumor_max_ml=getattr(args, "small_tumor_max_ml", 5.),
+                        foreground_jitter_fraction=getattr(args, "foreground_jitter_fraction", 0.))
                     try:
                         probe_items = [probe_data[i] for i in range(args.batch_size)]
                         real_batch = {key: torch.stack([r[key] for r in probe_items])
@@ -2342,7 +2450,11 @@ def train_command(args):
                     finally:
                         probe_data.close()
                     result = preflight_model(candidate, patch, args.batch_size, device, precision,
-                                             args.lambda_ds, args.lambda_boundary, real_batch)
+                                             args.lambda_ds, args.lambda_boundary, real_batch,
+                                             loss_type=getattr(args, "loss", "dice_bce"),
+                                             alpha=getattr(args, "loss_alpha", .7),
+                                             beta=getattr(args, "loss_beta", .3),
+                                             gamma=getattr(args, "loss_gamma", 4/3))
                 else:
                     result = {"status": "not_run", "reason": "--preflight not selected; fit is unverified"}
                 result["preset"] = preset
@@ -2439,7 +2551,10 @@ def train_command(args):
                                    args.steps_per_epoch * args.batch_size, args.seed, epoch,
                                    args.foreground_probability, not args.no_augmentation, 2, args.metadata_control,
                                    getattr(args, "anatomical_background_probability", 0.),
-                                   getattr(args, "hard_negative_probability", 0.), hard_negatives)
+                                   getattr(args, "hard_negative_probability", 0.), hard_negatives,
+                                   small_tumor_probability=getattr(args, "small_tumor_probability", 0.),
+                                   small_tumor_max_ml=getattr(args, "small_tumor_max_ml", 5.),
+                                   foreground_jitter_fraction=getattr(args, "foreground_jitter_fraction", 0.))
             loader_options = {"batch_size": args.batch_size, "num_workers": args.workers,
                               "pin_memory": device.type == "cuda", "shuffle": False, "drop_last": False,
                               "worker_init_fn": seed_worker,
@@ -2451,6 +2566,8 @@ def train_command(args):
             optimizer.zero_grad(set_to_none=True)
             sums = Counter()
             sampling_counts, positive_patches, patch_foreground_sum, sampling_fallbacks = Counter(), 0, 0., 0
+            patient_patch_counts = Counter()
+            small_tumor_draws = small_tumor_positive_patches = small_tumor_stratum_fallbacks = 0
             gradient_norms, skipped_updates = [], 0
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -2460,6 +2577,13 @@ def train_command(args):
                 positive_patches += int(batch["contains_foreground"].sum().item())
                 patch_foreground_sum += float(batch["foreground_fraction"].sum().item())
                 sampling_fallbacks += int(batch["sampling_fallback"].sum().item())
+                patient_patch_counts.update(batch.get("patient_id", ()))
+                if "small_tumor_sample" in batch:
+                    small_tumor_draws += int(batch["small_tumor_sample"].sum().item())
+                    small_tumor_positive_patches += int(
+                        (batch["small_tumor_sample"] & batch["contains_foreground"]).sum().item())
+                if "small_tumor_stratum_fallback" in batch:
+                    small_tumor_stratum_fallbacks += int(batch["small_tumor_stratum_fallback"].sum().item())
                 image = batch["image"].to(device, non_blocking=device.type == "cuda")
                 target = batch["mask"].to(device, non_blocking=device.type == "cuda")
                 band = batch["boundary"].to(device, non_blocking=device.type == "cuda")
@@ -2508,6 +2632,10 @@ def train_command(args):
                    "actual_foreground_patch_fraction": positive_patches / (args.steps_per_epoch * args.batch_size),
                    "mean_patch_foreground_fraction": patch_foreground_sum / (args.steps_per_epoch * args.batch_size),
                    "sampling_counts": dict(sampling_counts), "sampling_fallbacks": sampling_fallbacks,
+                   "small_tumor_foreground_share": (small_tumor_draws / sampling_counts["foreground"]
+                                                     if sampling_counts["foreground"] else None),
+                   "small_tumor_positive_patches": small_tumor_positive_patches,
+                   "small_tumor_stratum_fallbacks": small_tumor_stratum_fallbacks,
                    "skipped_optimizer_updates": skipped_updates, "validation_dice": None,
                    "validation_hd95_mm_finite_only": None, "validation_surface_dice": None,
                    "validation_seconds": None, "validation_failures": None, "validation_complete_misses": None,
@@ -2557,6 +2685,10 @@ def train_command(args):
                 "counts": dict(sampling_counts), "fallbacks": sampling_fallbacks,
                 "actual_foreground_patch_fraction": row["actual_foreground_patch_fraction"],
                 "mean_patch_foreground_fraction": row["mean_patch_foreground_fraction"],
+                "small_tumor_foreground_share": row["small_tumor_foreground_share"],
+                "small_tumor_positive_patches": small_tumor_positive_patches,
+                "small_tumor_stratum_fallbacks": small_tumor_stratum_fallbacks,
+                "patient_patch_counts": dict(patient_patch_counts),
                 "scope": "training patches after augmentation, not full-volume performance"})
             LOGGER.info("Epoch %d complete: loss %.4f, validation Dice %s", epoch + 1, row["loss"], row["validation_dice"])
             if args.early_stopping_checks > 0 and stale_checks >= args.early_stopping_checks:
@@ -4193,16 +4325,22 @@ def add_train_arguments(parser):
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--clip-grad", type=float, default=12.)
     parser.add_argument("--foreground-probability", type=float, default=.5)
+    parser.add_argument("--small-tumor-probability", type=float, default=0.,
+                        help="Conditional share of foreground-centred crops from small TRAINING patients; 0 preserves uniform patient sampling.")
+    parser.add_argument("--small-tumor-max-ml", type=float, default=5.,
+                        help="Training reference-volume cutoff in mL for the small-patient stratum (strictly below this value).")
+    parser.add_argument("--foreground-jitter-fraction", type=float, default=0.,
+                        help="Random foreground crop-centre offset as a fraction of patch size, in [0,0.5); selected tumour voxel stays in the crop.")
     parser.add_argument("--anatomical-background-probability", type=float, default=0.,
                         help="Training tumour-free patches centred on lung-like HU; remainder is uniform sampling.")
     parser.add_argument("--hard-negative-probability", type=float, default=0.)
     parser.add_argument("--hard-negative-index", help="Fingerprint-checked train-only working-grid centres from mine-negatives.")
     parser.add_argument("--lambda-ds", type=float, default=1.)
     parser.add_argument("--lambda-boundary", type=float, default=.1)
-    parser.add_argument("--loss", choices=("dice_bce", "focal_tversky", "dice_focal_tversky"), default="dice_bce",
-                        help="Loss function: default foreground soft Dice + BCE, focal_tversky, or combined.")
-    parser.add_argument("--loss-alpha", type=float, default=0.7, help="Focal Tversky false-positive penalty parameter.")
-    parser.add_argument("--loss-beta", type=float, default=0.3, help="Focal Tversky false-negative penalty parameter.")
+    parser.add_argument("--loss", choices=SEGMENTATION_LOSSES, default="dice_bce",
+                        help="dice_bce (legacy), focal_tversky, dice_focal_tversky, or bce_tversky (BCE + plain Tversky).")
+    parser.add_argument("--loss-alpha", type=float, default=0.7, help="Tversky false-positive penalty parameter.")
+    parser.add_argument("--loss-beta", type=float, default=0.3, help="Tversky false-negative penalty parameter.")
     parser.add_argument("--loss-gamma", type=float, default=1.3333333333333333, help="Focal Tversky exponent gamma.")
     parser.add_argument("--no-augmentation", action="store_true")
     parser.add_argument("--val-every", type=int, default=5)
