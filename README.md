@@ -1,366 +1,94 @@
-# MSF-HSAT
+# MSF-HSAT · 3D lung tumor segmentation
 
-## 3D Lung Tumour Segmentation from CT Scans
+MSF-HSAT takes a chest CT and outlines the primary lung tumor across the scan. We trained the PyTorch model on expert contours using an 8 GB laptop GPU. It reads overlapping 3D patches and joins their predictions into one mask in the scan’s original coordinates.
 
-**Multi-Scale Feature Fusion and Hybrid Spectral Attention Transformer**
+[Results](#recorded-results) · [Inside the model](#model-architecture) · [Run the checks](#installation)
 
-A computer vision research project that learns to outline the annotated primary
-lung tumour in a three-dimensional CT scan. Built with PyTorch, it covers the
-complete experiment workflow: data preparation, training, native-resolution
-prediction, evaluation, and visual reporting.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme-media/scan-to-mask.png">
+  <img src="docs/readme-media/scan-to-mask.gif" width="100%" alt="A schematic chest slice, an overlapping window moving across it, and the tumor outline obtained after blending the scores and applying a cutoff.">
+</picture>
 
-> **Research prototype, not a diagnostic tool.** This model predicts the annotated
-> primary tumour volume (usually GTV-1). It does not diagnose cancer, classify
-> benign versus malignant nodules, or identify every lesion in a scan.
-
-[Overview](#project-overview) · [Architecture](#model-architecture) ·
-[Dataset](#dataset-and-preprocessing) · [Results](#recorded-results) ·
-[Setup](#installation) · [Workflow](#training-and-evaluation-workflow) ·
-[Documentation](#project-structure-and-documentation)
-
-## Results at a Glance
-
-| Partition / Configuration | Mean Dice | Median Dice | Precision | Recall | HD95 (mm) | Surface Dice |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Historical Validation (threshold 0.98, raw) | 0.4761 | 0.4908 | 0.5438 | 0.4800 | 110.23 | 0.2796 |
-| **Optimized Validation (Phase A: threshold 0.98 + 2.0 mL cutoff)** | **0.4945** | **0.5945** | **0.5905** | 0.4750 | — | — |
-| Historical Held-Out Test (frozen threshold 0.98 reference) | 0.4217 | 0.4403 | 0.4925 | 0.4586 | 110.00 | 0.2584 |
-
-*All values are taken from the recorded experiments in `docs/RESULTS.md` and `docs/OPTIMIZATION_EXPERIMENTS.md`. The optimized operating point was selected strictly on validation data without touching or leaking the held-out test set. No clinical claims are made.*
-
-![Metrics summary](outputs/figures/msf_hsat_metrics.png)
-
-## Project overview
-
-A CT scan is a stack of slices forming a 3D image. A segmentation mask marks which
-voxels belong to the target tumour. Unlike image classification, the output is
-an outline throughout the volume, not one label for the entire scan.
-
-This project uses small 3D patches during training to fit within available GPU
-memory. During inference, it moves across the full scan with overlapping patches,
-blends their predictions, and maps the result back to the original CT geometry.
-It does **not** use a ground-truth tumour crop to locate the target at inference.
-
-The implementation includes:
-
-- **`hybrid3d`:** the proposed MSF-HSAT convolutional, transformer, and wavelet model.
-- **`baseline3d`:** a residual 3D U-Net for controlled comparisons.
-- **A reproducible pipeline:** patient-grouped splits, checkpoint/resume support,
-  validation-only operating-point selection, metrics, and offline HTML reports.
-
-The baseline is implemented, but matched baseline and ablation results are not
-yet established. Implementing an architectural component does not prove that it
-improves performance.
-
-## Model architecture
-
-[![MSF-HSAT compact architecture: residual encoder, transformer context, wavelet skips, adaptive decoder, and segmentation heads](outputs/figures/msf_hsat_architecture.png)](outputs/figures/msf_hsat_architecture.svg)
-
-*Architecture of the compact configuration. Open the image for a detailed view.*
-
-| Component | What it does |
-| --- | --- |
-| Two-window CT input | Presents lung and soft-tissue intensity ranges as separate channels. |
-| Residual 3D encoder | Extracts features at five spatial scales, with early anisotropic kernels. |
-| Multi-scale feature blocks | Use different dilation rates to gather local information at several scales. |
-| Bottleneck transformer | Relates spatial features across the compressed patch representation. |
-| Conditioned wavelet skips | Separate coarse/detail features with 3D Haar transforms; refine them using attention, decoder context, and acquisition descriptors. |
-| Adaptive decoder fusion | Learns per-channel weights for combining decoder and encoder feature sources. |
-| Segmentation head | Produces voxel-wise logits, converted to probabilities and a binary mask. |
-
-Two auxiliary segmentation heads and a boundary head provide additional
-supervision during training. The objective combines soft Dice and binary
-cross-entropy with weighted auxiliary and boundary losses.
-
-The recorded **compact** configuration uses a `32 × 96 × 96` voxel patch,
-encoder widths `16/32/64/128/192`, and **6,955,694 parameters**. At the working
-spacing, that patch covers `80 × 96 × 96 mm`. Larger presets exist, but their
-availability is not evidence of better accuracy.
-
-See the [detailed user guide](docs/USER_GUIDE.md) for the implementation background
-and [controlled experiment plans](docs/EXPERIMENTS.md) for baseline/ablation recipes.
-
-## Dataset and preprocessing
-
-The recorded experiments use the
-[TCIA NSCLC-Radiomics collection](https://www.cancerimagingarchive.net/collection/nsclc-radiomics/).
-The dataset is obtained separately and is **not included in this repository**.
-
-| Item | Recorded experiment |
-| --- | --- |
-| Target | Annotated primary gross tumour volume, GTV-1 |
-| Eligible cases after project QC | 413 |
-| Training / validation / test | 247 / 83 / 83 |
-| Split policy | Grouped by patient and source identity; seed 42 |
-| Working spacing, z/y/x | `2.5 / 1 / 1 mm` |
-| Input channels | Lung window `[-1000, 400] HU` and soft-tissue window `[-160, 240] HU` |
-| Supported ingestion | Paired NIfTI CT/masks, or raw CT with RTSTRUCT |
-| Not implemented | DICOM SEG ingestion |
-
-Preparation checks image/mask geometry, labels, and source provenance. Eligibility
-is determined by those checks; 413 is the recorded usable cohort, not a promise
-that every download or conversion produces the same count.
-
-### What is the cache?
-
-The processed cache stores reusable CT arrays, masks, and metadata on disk.
-Training reads patches from these prepared arrays instead of repeatedly converting
-the original scans. This reduces repeated preprocessing and helps keep RAM/VRAM
-use bounded.
-
-The **manifest** lists the prepared cases and their provenance. The **split file**
-records which patients belong to training, validation, and test. These are separate
-from the cached image arrays; preserve all three for reproducibility.
-
-The local 413-case cache was restored and its audit passed, including 12 raw
-geometry rechecks. That is a local verification record, not data shipped with Git.
-See [data audits and recovery](docs/TRAINING_IMPROVEMENTS.md).
+The illustration shows one axial slice of a synthetic volume. The moving square is a cross-section of a 3D patch. The green outline is the final mask on that slice. [View the still figure](docs/readme-media/scan-to-mask.png)
 
 ## Recorded results
 
-**Latest recorded comparison: 7 November 2026.** Both runs completed 100 epochs.
-The historical model selected epoch 90; the corrected model selected epoch 100,
-using full-volume validation Dice at threshold 0.5.
+Would a larger patch help the model find the tumor? We compared two patch sizes on the same **83 validation patients**, then tried a stricter cutoff on the medium model. Dice measures how much the model’s mask overlaps the expert contour. A perfect match scores 1. Each patient counts equally in the mean. All three rows use unfiltered masks.
 
-Dice measures overlap between the predicted mask and reference: **0 means no
-overlap; 1 means perfect overlap**. It is not classification accuracy.
+| Patch size in voxels (depth × height × width) | Probability cutoff | Mean Dice | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: |
+| Compact · 32 × 96 × 96 | 0.50 | 0.3774 | 0.2858 | 0.7036 |
+| Medium · 48 × 128 × 128 | 0.50 | 0.4618 | 0.4032 | 0.6705 |
+| Medium · same checkpoint | 0.95 | **0.5066** | **0.5610** | 0.5271 |
 
-### Matched validation comparison — 83 patients
+The larger patch improved mean overlap at the same cutoff. On the medium model, raising the cutoff reduced the average extra volume drawn by the model from **64.7 to 21.8 mL**. It also increased the average tumor volume left out from **20.9 to 31.9 mL**. At 0.95, six masks missed the reference entirely. All six tumors were smaller than 20 mL. [Measurements and run notes](docs/readme-media/experiment-records.md)
 
-| Evaluation policy | Previous compact model | Corrected compact model |
-| --- | ---: | ---: |
-| Mean patient Dice, threshold 0.50 | 0.3563 | **0.3774** |
-| Mean patient Dice, validation-selected threshold 0.98 | 0.4648 | **0.4761** |
-| Zero-overlap cases ($Dice = 0.0$), threshold 0.98 | 7 / 83 | 7 / 83 |
-| Empty predictions ($P = 0$), threshold 0.98 | 0 / 83 | 0 / 83 |
+<details>
+<summary>Watch the training curves and threshold comparison</summary>
 
-No component removal was applied to these rows. The corrected run uses corrected
-training-only acquisition statistics and a mixed sampler: 50% foreground-centred,
-40% anatomical-background, and 10% uniform selection. These are selection
-probabilities, not guaranteed observed patch fractions. This is **not** a
-normalization-only comparison.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme-media/patch-study.png">
+  <img src="docs/readme-media/patch-study.gif" width="100%" alt="Mean validation Dice for the compact and medium patches at ten-epoch intervals, followed by the precision and recall trade-off at cutoffs of 0.50 and 0.95.">
+</picture>
 
-At threshold 0.98, the paired mean Dice difference is **+0.0113**, with a conditional
-patient-bootstrap 95% interval of **[-0.0104, +0.0327]**. The interval includes zero:
-the new model has a modest higher average, but a clear improvement is not yet
-established. Its boundary metrics are slightly worse.
+[View both charts as a still figure](docs/readme-media/patch-study.png)
 
-**Important interpretation:**
+</details>
 
-- The 0.98 threshold was selected on validation. Its higher score reflects an
-  operating-point change, not additional learning or an independent test result.
-- The corrected model produces zero geometric overlap ($TP = 0$) in 5 cases at 0.50 and 7 cases at 0.98; empty predictions ($P = 0$) occur in 0 / 83 cases.
-- In contrast to the flawed "largest-component-only" rule (which raised Dice to 0.4947 but dropped 23 lesions), physical component volume filtering (`min-volume` at 2.0 mL) elevates Mean Dice to **0.4945** while dropping only 3 small $< 2$ mL lesions; setting the cutoff to 0.5 mL achieves **0 completely empty predictions**.
-- A historical test evaluation recorded Dice **0.4217** at its frozen 0.98
-  threshold. **No corrected-model test result is reported.** Do not use the
-  historical test results to choose new settings.
+**Held-out test.** An earlier compact checkpoint scored **0.4217 mean Dice** on 83 separate test patients at its frozen cutoff of 0.98. The medium checkpoint’s held-out test result is pending. [Historical results](docs/RESULTS.md) · [Evaluation protocol](docs/EVALUATION.md)
 
-See [full results, provenance, and limitations](docs/RESULTS.md) for precision,
-recall, surface metrics, checkpoint hashes, and comparison details.
+## Model architecture
+
+MSF-HSAT stands for *Multi-Scale Feature Fusion and Hybrid Spectral Attention Transformer*. [PyTorch implementation](lung_ct_segmentation.py)
+
+- **Read a patch.** Two intensity windows show lung and soft tissue from the same CT. A five-stage 3D convolutional encoder compresses a medium patch into 384 spatial tokens. Two transformer blocks exchange information across that patch.
+- **Recover the outline.** At two encoder stages, a 3D Haar transform separates coarse structure from fine detail. The decoder learns how much weight to give those features as it rebuilds the mask.
+- **Cover the whole scan.** At inference, neighboring patches overlap by 50%. The program blends their scores with Gaussian weights, applies a sigmoid, and maps the probabilities back to the original CT grid before applying the cutoff. Only the CT is needed to produce a prediction.
+
+## Dataset and preprocessing
+
+We used the **NSCLC-Radiomics** collection from The Cancer Imaging Archive. Of 422 source patients, 413 passed the project’s quality checks. The patient-level split was **247 training, 83 validation, and 83 test**. The target is the expert-drawn primary gross tumor volume, **GTV-1**.
+
+The pipeline accepts CT with DICOM RTSTRUCT contours or paired NIfTI images and masks. It checks image and contour alignment and resamples to 2.5 × 1 × 1 mm. The compact patch covers 80 mm through the slice stack. The medium patch covers 120 mm. This is an academic segmentation study. [Dataset and attribution](https://doi.org/10.7937/K9/TCIA.2015.PF0M9REI)
 
 ## Installation
 
-Use Python **3.11 or 3.12** in a dedicated virtual environment. Commands below use
-Windows PowerShell and run from the repository root.
+To try the code without downloading patient scans, run the synthetic checks. These commands use Windows PowerShell and Python 3.12. Python 3.11 is also supported.
 
-### 1. Clone and create an environment
-
-```powershell
+~~~powershell
 git clone https://github.com/Bhargav12-surya/CV-lung-segmentation-.git
-cd CV-lung-segmentation-
+Set-Location CV-lung-segmentation-
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-```
+$projectPython = ".\.venv\Scripts\python.exe"
+& $projectPython -m pip install "torch>=2.3,<3" --index-url https://download.pytorch.org/whl/cpu
+& $projectPython -m pip install -r requirements.txt
+& $projectPython lung_ct_segmentation.py doctor
+& $projectPython lung_ct_segmentation.py self-test --output self_test.json
+~~~
 
-### 2. Install dependencies
-
-Install the PyTorch build appropriate for your OS and GPU using the
-[official PyTorch installation selector](https://pytorch.org/get-started/locally/),
-inside this environment. Then install the project requirements:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip check
-```
-
-GPU training requires a compatible CUDA-enabled build. On Linux, replace
-`.\.venv\Scripts\python.exe` with `.venv/bin/python`. Other accelerator backends
-are not advertised as supported.
-
-### 3. Check the environment and code
-
-```powershell
-.\.venv\Scripts\python.exe lung_ct_segmentation.py doctor
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-The latest local regression run passed **69 tests** without patient data or model
-training. CI is configured for CPU checks on Python 3.11 and 3.12; see
-[GitHub Actions](https://github.com/Bhargav12-surya/CV-lung-segmentation-/actions)
-for actual remote run status.
-
-The optional `self-test` command also checks mathematical operations, synthetic
-imaging, and small model forward/backward/update paths. It is not a dataset
-training run or an accuracy evaluation.
-
-Dependency ranges are declared in `requirements.txt`, not locked to one
-installation. Retain the environment record saved with each real experiment.
+`doctor` reports the environment. The self-test exercises the pipeline on small synthetic inputs and writes its results to `self_test.json`. For GPU training, repeat the setup in a fresh environment and install the CUDA build that matches your system in place of the CPU wheel. [PyTorch installation options](https://pytorch.org/get-started/locally/)
 
 ## Training and evaluation workflow
 
-**These are commands to run deliberately, not actions performed by this README
-update.** Preparation needs separately obtained data; training needs appropriate
-hardware. Use fresh run/output paths. Do not recreate an existing experiment's
-manifest or patient split just to retry training.
+The repository contains the implementation and aggregate results. To train, obtain the collection separately, prepare its scans, and create a patient split. To predict on an unlabeled scan, use a trained checkpoint with the `predict` command. [Data preparation and command examples](docs/USER_GUIDE.md)
 
-### 1. Prepare data and create a patient split
+<details>
+<summary>Train the medium model with a prepared manifest and split</summary>
 
-For a **new dataset setup only**, the raw CT + RTSTRUCT route is:
+Run this from the repository root with a new output directory. Set `$projectPython` to the Python executable in your GPU environment first.
 
-```powershell
-.\.venv\Scripts\python.exe lung_ct_segmentation.py prepare `
-  --dicom-root data/nsclc_radiomics `
-  --output prepared/nsclc `
-  --roi GTV-1 `
-  --spacing 2.5 1 1 `
-  --release "YOUR_ACTUAL_DATA_RELEASE"
+~~~powershell
+& $projectPython lung_ct_segmentation.py train `
+  --manifest prepared/nsclc/manifest.json --splits splits/main.json `
+  --run runs/msf_hsat_medium_seed42 --model hybrid3d --preset medium `
+  --max-epochs 100 --steps-per-epoch 1000 --batch-size 1 --accumulation 2 `
+  --lr 5e-5 --seed 42 --workers 0 --val-every 10 `
+  --foreground-probability 0.5 --anatomical-background-probability 0.4 `
+  --hard-negative-probability 0 --preflight
+~~~
 
-.\.venv\Scripts\python.exe lung_ct_segmentation.py split `
-  --manifest prepared/nsclc/manifest.json `
-  --output splits/main.json `
-  --seed 42 --val-fraction 0.2 --test-fraction 0.2
-```
+Preflight checks memory use and then starts training. Use `evaluate` on the validation partition to export full-volume probability maps and an HTML report. Use `select-threshold` on those saved probabilities to freeze the cutoff before evaluating the held-out patients.
 
-Replace `YOUR_ACTUAL_DATA_RELEASE` with the actual downloaded source version.
-For paired NIfTI inputs and QC guidance, see the [user guide](docs/USER_GUIDE.md).
-If the verified cache, manifest, and split already exist, **skip this step**.
+</details>
 
-### 2. Train one model
-
-This example uses the corrected compact sampling recipe. Run it only when ready;
-`--preflight` performs forward/backward/optimizer allocation checks **and then
-continues into training**.
-
-```powershell
-.\.venv\Scripts\python.exe lung_ct_segmentation.py train `
-  --manifest prepared/nsclc/manifest.json `
-  --splits splits/main.json `
-  --run runs/example_hybrid_seed42 `
-  --model hybrid3d --preset compact --preflight `
-  --max-epochs 100 --steps-per-epoch 1000 `
-  --batch-size 1 --accumulation 2 --workers 0 `
-  --seed 42 --lr 5e-5 `
-  --foreground-probability 0.5 `
-  --anatomical-background-probability 0.4 `
-  --hard-negative-probability 0 `
-  --val-every 10
-```
-
-`steps-per-epoch` counts microbatches, not optimizer updates. Gradient accumulation
-combines two microbatches per update in this example. Validation selects `best.pt`;
-`last.pt` supports resuming the original run. Existing checkpoints retain their
-saved scientific settings, including acquisition statistics.
-
-Change `--model` to `baseline3d` for the implemented residual U-Net. Fair comparisons
-must also match the data split, training budget, sampling, and evaluation policy;
-see [experiment planning](docs/EXPERIMENTS.md).
-
-### 3. Evaluate the selected checkpoint on validation
-
-```powershell
-.\.venv\Scripts\python.exe lung_ct_segmentation.py evaluate `
-  --manifest prepared/nsclc/manifest.json `
-  --splits splits/main.json --partition val `
-  --checkpoint runs/example_hybrid_seed42/checkpoints/best.pt `
-  --output evaluations/example_val
-```
-
-The evaluation includes original-grid probability/mask exports, patient metrics,
-aggregate metrics, and `report.html`. Training-patch loss is not the same as
-full-volume validation performance.
-
-### 4. Select and freeze an operating point on validation
-
-An operating point specifies the probability threshold and postprocessing used
-to turn probabilities into a mask.
-
-```powershell
-.\.venv\Scripts\python.exe lung_ct_segmentation.py select-threshold `
-  --evaluation evaluations/example_val `
-  --manifest prepared/nsclc/manifest.json `
-  --splits splits/main.json `
-  --output evaluations/example_operating_point.json `
-  --thresholds 0.3 0.5 0.7 0.85 0.9 0.95 0.97 0.98 0.985 0.99 0.995 0.999 `
-  --postprocess-modes none
-```
-
-The saved operating point binds the selection to its checkpoint and data/split
-provenance. **Never select thresholds, postprocessing, or model settings on the
-test set.** For a planned final test assessment, pass the frozen file through
-`evaluate --operating-point`; see the [evaluation protocol](docs/EVALUATION.md).
-
-## Baseline results (U‑Net)
-
-| Metric | Value |
-|--------|-------|
-| Mean Dice (val) | TBD |
-| Mean Dice (test) | TBD |
-| Precision (val) | TBD |
-| Recall (val) | TBD |
-| HD95 (mm) | TBD |
-| Surface Dice | TBD |
-
-*Baseline results are not yet recorded; populate after a controlled baseline run.*
-
-## Project structure and documentation
-
-```text
-.
-├── lung_ct_segmentation.py    # Core CLI, data pipeline, models, training, evaluation
-├── requirements.txt          # Dependency ranges
-├── tests/                    # Synthetic regression tests
-├── scripts/                  # Audit, recovery, planning, saved-validation analysis
-├── docs/                     # Guides, results, protocols, and review notes
-├── outputs/figures/           # Tracked architecture/methodology illustrations
-└── .github/workflows/         # CPU verification workflow
-```
-
-| Read next | Purpose |
-| --- | --- |
-| [User guide](docs/USER_GUIDE.md) | Detailed concepts, input formats, architecture, and CLI background |
-| [Results](docs/RESULTS.md) | Recorded experiments, metrics, provenance, and limitations |
-| [Evaluation protocol](docs/EVALUATION.md) | Failure counts, frozen operating points, and paired comparisons |
-| [Experiment plans](docs/EXPERIMENTS.md) | Controlled baseline, hybrid, and component-removal plans |
-| [Training and data notes](docs/TRAINING_IMPROVEMENTS.md) | Sampling, audits, cache recovery history, and measured probes |
-| [Verification review](docs/REVIEW.md) | What was checked and the scope of that evidence |
-
-Some user-guide passages describe the original delivery environment. For current
-verification and comparison policies, use the linked review and evaluation notes.
-
-Generated directories such as `data/`, `prepared/`, `splits/`, `runs/`, and
-`evaluations/` are local artifacts, not required tracked folders in a fresh clone.
-The repository excludes patient data, patient-level predictions, credentials,
-environments, and model checkpoints. It publishes only source, documentation,
-tests, diagrams, and aggregate results.
-
-## Limitations and next research steps
-
-Small-target localization, false positives, and large boundary errors remain
-important limitations. More complex architecture does not by itself establish
-better performance.
-
-Next priorities are to inspect missed targets, verify learning on explicitly
-selected small **training** cases, and test one controlled change at a time.
-Matched baselines, ablations, repeated seeds, and independent data are still needed.
-Novelty, clinical usefulness, and superiority over published methods are **not
-established**.
-
-## Data attribution and code licensing
-
-Credit the NSCLC-Radiomics collection and follow its source citation and usage
-terms. Dataset rights are separate from rights to this implementation; do not
-redistribute patient data through this repository.
-
-No code licence has been assigned in this repository. Public availability alone
-does not grant general reuse rights; the owner should choose an appropriate
-licence before offering those rights.
+Team 15 · V. Pujya Ganesh, P. Bhargav Ram, Vishnu Karthik C, and Amith Vignesh K · Amrita Vishwa Vidyapeetham, Faridabad. [Code license](LICENSE)
