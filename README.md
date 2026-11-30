@@ -72,6 +72,8 @@ $projectPython = ".\.venv\Scripts\python.exe"
 
 The repository contains the implementation and aggregate results. To train, obtain the collection separately, prepare its scans, and create a patient split. To predict on an unlabeled scan, use a trained checkpoint with the `predict` command. [Data preparation and command examples](docs/USER_GUIDE.md)
 
+To test whether local CT texture helps with small tumours, see the [entropy experiment guide](docs/ENTROPY_EXPERIMENT.md). Entropy-guided crop selection is optional, off by default, and has no measured performance result yet.
+
 <details>
 <summary>Train the medium model with a prepared manifest and split</summary>
 
