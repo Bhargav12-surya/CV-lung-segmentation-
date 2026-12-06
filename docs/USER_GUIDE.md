@@ -539,7 +539,7 @@ Once QC and splits are correct, deliberately train on one or two **actual traini
 python lung_ct_segmentation.py train --manifest "prepared/nsclc/manifest.json" --splits "splits/main.json" --run "runs/overfit_diagnostic" --model hybrid3d --preset compact --preflight --overfit-cases 1 --max-epochs 20 --steps-per-epoch 20 --val-every 1 --batch-size 1 --accumulation 1 --workers 0
 ```
 
-This selects the first training case, disables augmentation, and evaluates those same selected training cases as a **memorization diagnostic**. It does not move them into the true validation/test partitions. The run/checkpoint records `overfit_cases`, and its criterion is labeled as diagnostic.
+This selects the first training case, disables augmentation, and evaluates that same case as a **memorization diagnostic**. To investigate a specific small target, replace `--overfit-cases 1` with `--overfit-case-id YOUR_TRAIN_CASE_ID`, using an exact `case_id` from the split's training partition (one or two distinct IDs are supported). The run and checkpoint record the selected cases. Regular prediction and evaluation reject diagnostic checkpoints; use the run's `diagnostic_evaluation` output. This does not evaluate the true validation or test patients.
 
 Expected reasoning: if a small model cannot learn even an audited example, inspect gradients, target alignment, windowing, loss balance, learning rate, foreground sampling and inference reconstruction before launching a large study. There is no guaranteed Dice threshold or epoch count. Strong memorization is not generalization, and these checkpoint results must not be presented as validation or test performance.
 

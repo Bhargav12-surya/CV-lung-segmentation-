@@ -74,6 +74,8 @@ The repository contains the implementation and aggregate results. To train, obta
 
 To test whether local CT texture helps with small tumours, see the [entropy experiment guide](docs/ENTROPY_EXPERIMENT.md). Entropy-guided crop selection is optional, off by default, and has no measured performance result yet.
 
+For the next accuracy comparison, see the [performance plan](docs/PERFORMANCE_PLAN.md): a training-case diagnostic and a native-CT nnU-Net v2 candidate evaluated on the same whole validation scans.
+
 <details>
 <summary>Train the medium model with a prepared manifest and split</summary>
 

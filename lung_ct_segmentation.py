@@ -458,17 +458,12 @@ def validate_simple_polygon_xy(points):
             raise UserError("Self-intersecting/touching target contour requires verified external rasterization.")
 
 
-def read_raw_case(row, roi_name):
-    """Strict single-frame parallel-slice CT + CLOSED_PLANAR RTSTRUCT route.
-
-    RT-utils rasterizes all contours on each plane together (OpenCV even/odd fill).
-    We reject XOR, open, keyhole/self-intersecting and nonplanar contour encodings
-    rather than pretending every possible RTSTRUCT encoding is implemented.
-    A temporary folder isolates ONLY the referenced CT series for RT-utils.
-    """
-    pydicom, sitk = require("pydicom"), require("SimpleITK")
-    builder = require("rt_utils").RTStructBuilder
-    files = [Path(p) for p in row["ct_files"]]
+def inspect_raw_ct(ct_files, series_uid):
+    """Inspect and physically sort a single-frame, parallel-slice DICOM CT series."""
+    pydicom = require("pydicom")
+    files = [Path(p) for p in ct_files]
+    if len(files) < 2:
+        raise UserError("Insufficient CT planes or duplicate slice positions.")
     heads = [pydicom.dcmread(str(p), stop_before_pixels=True) for p in files]
     first = heads[0]
     orientation = np.asarray(first.ImageOrientationPatient, dtype=float)
@@ -477,7 +472,7 @@ def read_raw_case(row, roi_name):
     if not np.allclose(np.linalg.norm(normal), 1, atol=1e-4):
         raise UserError("Invalid CT orientation vectors.")
     for h in heads:
-        if (str(h.SeriesInstanceUID) != row["series_uid"]
+        if (str(h.SeriesInstanceUID) != series_uid
                 or str(h.PatientID) != str(first.PatientID)
                 or str(h.FrameOfReferenceUID) != str(first.FrameOfReferenceUID)
                 or str(h.StudyInstanceUID) != str(first.StudyInstanceUID)
@@ -500,6 +495,43 @@ def read_raw_case(row, roi_name):
     sop_set = {str(h.SOPInstanceUID) for h in heads}
     if len(sop_set) != len(heads):
         raise UserError("Duplicate SOPInstanceUIDs in CT series.")
+    return files, heads, positions, normal, spacing_z
+
+
+def read_inspected_ct(files, heads, positions, normal, spacing_z):
+    """Read native HU once, checking the decoded grid against the DICOM headers."""
+    sitk = require("SimpleITK")
+    first = heads[0]
+    orientation = np.asarray(first.ImageOrientationPatient, dtype=float)
+    reader = sitk.ImageSeriesReader()
+    reader.SetFileNames([str(p) for p in files])
+    image = sitk.Cast(reader.Execute(), sitk.sitkFloat32)
+    # GDCM/SimpleITK already applies DICOM rescale slope/intercept.
+    if not np.allclose(image.GetSpacing()[2], spacing_z, atol=.01):
+        raise UserError("Image reader and inspected CT spacing disagree.")
+    expected_direction = np.column_stack((orientation[:3], orientation[3:], normal)).reshape(-1)
+    if (image.GetSize() != (int(first.Columns), int(first.Rows), len(heads))
+            or not np.allclose(image.GetOrigin(), positions[0], atol=.01)
+            or not np.allclose(image.GetDirection(), expected_direction, atol=1e-4)
+            or not np.allclose(image.GetSpacing()[:2], np.asarray(first.PixelSpacing)[::-1], atol=1e-5)):
+        raise UserError("CT reader axes/origin/grid differ from inspected DICOM geometry.")
+    return image
+
+
+def read_raw_case(row, roi_name):
+    """Rasterize a verified CLOSED_PLANAR RTSTRUCT on the referenced native CT.
+
+    RT-utils uses even/odd fill; reject unsupported encodings instead of
+    rendering a possibly incorrect mask. The temporary directory isolates only
+    the already-verified CT slices for RT-utils.
+    """
+    pydicom, sitk = require("pydicom"), require("SimpleITK")
+    builder = require("rt_utils").RTStructBuilder
+    files, heads, positions, normal, spacing_z = inspect_raw_ct(row["ct_files"], row["series_uid"])
+    first = heads[0]
+    orientation = np.asarray(first.ImageOrientationPatient, dtype=float)
+    rowdir, coldir = orientation[:3], orientation[3:]
+    sop_set = {str(h.SOPInstanceUID) for h in heads}
     rt = pydicom.dcmread(row["rtstruct"], stop_before_pixels=True)
     _, referenced, frames = dicom_references(rt)
     if not referenced.issubset(sop_set):
@@ -537,18 +569,7 @@ def read_raw_case(row, roi_name):
         validate_simple_polygon_xy(np.column_stack((x, y)))
         if x.min() < -.5 or x.max() > first.Columns - .5 or y.min() < -.5 or y.max() > first.Rows - .5:
             raise UserError("Target contour falls outside CT field of view.")
-    reader = sitk.ImageSeriesReader()
-    reader.SetFileNames([str(p) for p in files])
-    image = sitk.Cast(reader.Execute(), sitk.sitkFloat32)
-    # GDCM/SimpleITK already applies DICOM rescale slope/intercept. Do NOT apply them again.
-    if not np.allclose(image.GetSpacing()[2], spacing_z, atol=.01):
-        raise UserError("Image reader and inspected CT spacing disagree.")
-    expected_direction = np.column_stack((rowdir, coldir, normal)).reshape(-1)
-    if (image.GetSize() != (int(first.Columns), int(first.Rows), len(heads))
-            or not np.allclose(image.GetOrigin(), positions[0], atol=.01)
-            or not np.allclose(image.GetDirection(), expected_direction, atol=1e-4)
-            or not np.allclose(image.GetSpacing()[:2], np.asarray(first.PixelSpacing)[::-1], atol=1e-5)):
-        raise UserError("CT reader axes/origin/grid differ from inspected DICOM geometry.")
+    image = read_inspected_ct(files, heads, positions, normal, spacing_z)
     with tempfile.TemporaryDirectory(prefix="ct-series-") as temp:
         for i, path in enumerate(files):
             target = Path(temp) / f"slice-{i:06d}.dcm"
@@ -2209,6 +2230,9 @@ def inference_command(args):
     device = select_device(args.device)
     manifest, base = load_manifest(args.manifest)
     model, saved = load_inference_model(args.checkpoint, device)
+    if saved.get("overfit_cases") or saved.get("diagnostic_case_ids"):
+        raise UserError("Training-case diagnostic checkpoints cannot be used for regular evaluation or "
+                        "prediction. Inspect the run's diagnostic_evaluation instead.")
     precision = resolve_precision(device, args.precision)
     threshold = saved["threshold"]
     threshold_source = saved["threshold_source"]
@@ -2242,8 +2266,6 @@ def inference_command(args):
             source_ids = set(saved.get("cohort_source_identities", []))
             if any(r["patient_id"] in training_ids or r["source_identity"] in source_ids for r in records):
                 raise UserError("External cohort overlaps known patient/source identities. Audit and remove duplicates.")
-        if saved.get("overfit_cases"):
-            LOGGER.warning("This checkpoint is an OVERFIT DIAGNOSTIC, not a generalization model.")
     else:
         records = [r for r in manifest["records"] if r["annotation_status"] == "unlabeled"]
         if not records:
@@ -2429,6 +2451,28 @@ def validate_train_args(args):
             raise UserError(f"Nonfinite --{key.replace('_','-')} is invalid.")
 
 
+def select_training_diagnostic(train_records, count=0, case_ids=None):
+    """Select one or two training cases, never obtaining records from another partition."""
+    if count not in (0, 1, 2):
+        raise UserError("--overfit-cases supports one or two actual training cases.")
+    if case_ids is not None:
+        if count:
+            raise UserError("Use either --overfit-case-id or --overfit-cases, not both.")
+        if (not isinstance(case_ids, (list, tuple)) or not 1 <= len(case_ids) <= 2
+                or any(not isinstance(case_id, str) or not case_id for case_id in case_ids)
+                or len(set(case_ids)) != len(case_ids)):
+            raise UserError("--overfit-case-id requires one or two unique training case IDs.")
+        by_id = {record["case_id"]: record for record in train_records}
+        if any(case_id not in by_id for case_id in case_ids):
+            raise UserError("--overfit-case-id accepts only exact case_id values from the training split.")
+        return [by_id[case_id] for case_id in case_ids]
+    if not count:
+        return None
+    if len(train_records) < count:
+        raise UserError("The training split has fewer cases than requested for the diagnostic.")
+    return train_records[:count]
+
+
 def train_command(args):
     require_torch()
     require("numpy")
@@ -2449,7 +2493,8 @@ def train_command(args):
         for key, default in (("anatomical_background_probability", 0.), ("hard_negative_probability", 0.),
                              ("hard_negative_index", None), ("preflight_only", False),
                              ("small_tumor_probability", 0.), ("small_tumor_max_ml", 5.),
-                             ("foreground_jitter_fraction", 0.), ("small_tumor_entropy_probability", 0.)):
+                             ("foreground_jitter_fraction", 0.), ("small_tumor_entropy_probability", 0.),
+                             ("overfit_cases", 0), ("overfit_case_id", None)):
             if key not in resume["train_args"]:
                 flag = "--" + key.replace("_", "-")
                 if flag in args._provided and getattr(args, key) != default:
@@ -2469,13 +2514,20 @@ def train_command(args):
     precision = resolve_precision(device, resume["precision"] if resume else args.precision)
     seed_everything(args.seed, args.deterministic)
     train_records = choose_records(manifest, split, "train")
-    validation_records = choose_records(manifest, split, "val")
-    if args.overfit_cases:
-        if args.overfit_cases not in (1, 2):
-            raise UserError("--overfit-cases supports one or two actual training cases.")
-        train_records = train_records[:args.overfit_cases]
+    diagnostic_records = select_training_diagnostic(
+        train_records, getattr(args, "overfit_cases", 0), getattr(args, "overfit_case_id", None))
+    diagnostic_ids = [record["case_id"] for record in diagnostic_records] if diagnostic_records else []
+    diagnostic_count = len(diagnostic_ids)
+    if resume and (resume.get("overfit_cases", diagnostic_count) != diagnostic_count
+                   or resume.get("diagnostic_case_ids", diagnostic_ids) != diagnostic_ids):
+        raise UserError("Resume diagnostic selection differs from the saved training-case diagnostic.")
+    metric_partition = "train-diagnostic" if diagnostic_count else "val"
+    if diagnostic_count:
+        train_records = diagnostic_records
         validation_records = train_records
         args.no_augmentation = True
+    else:
+        validation_records = choose_records(manifest, split, "val")
     stats = resume["acquisition_stats"] if resume else acquisition_statistics(train_records, base)
     hard_negatives, hard_fingerprint = load_hard_negative_index(
         getattr(args, "hard_negative_index", None), manifest, split, train_records, base)
@@ -2571,20 +2623,22 @@ def train_command(args):
                 "normalization_version": normalization_version, "implementation_sha256": implementation_sha256,
                 "hard_negative_index_fingerprint": hard_fingerprint,
                 "physical_patch_zyx_mm": (np.asarray(patch) * np.asarray(manifest["settings"]["spacing_zyx_mm"])).tolist(),
-                "selection_criterion": "mean per-patient full-volume validation Dice" if not args.overfit_cases else
+                "overfit_cases": diagnostic_count, "diagnostic_case_ids": diagnostic_ids,
+                "selection_criterion": "mean per-patient full-volume validation Dice" if not diagnostic_count else
                                        "mean training-case diagnostic full-volume Dice", "created": now()}
     atomic_json(run / "resolved_config.json", resolved)
     atomic_json(run / "environment.json", environment())
     atomic_json(run / "splits.json", split)
     protocol = {"program_version": VERSION, "model_name": config.name, "model_config": dataclasses.asdict(config),
                 "manifest": str(Path(args.manifest).resolve()), "manifest_fingerprint": manifest["fingerprint"],
-                "split_fingerprint": split["fingerprint"], "partition": "development",
+                "split_fingerprint": split["fingerprint"],
+                "partition": "train-diagnostic" if diagnostic_count else "development",
                 "threshold": args.threshold, "threshold_source": "prespecified before training, not test-tuned",
                 "surface_tolerance_mm": args.surface_tolerance_mm,
                 "surface_convention": "6-neighbor boundary voxel centers; pooled unweighted distances",
                 "postprocessing": "none", "target": manifest["settings"]["target_roi"],
                 "parameters": resolved["parameters"], "precision": precision, "patch": patch,
-                "overfit_cases": args.overfit_cases}
+                "overfit_cases": diagnostic_count, "diagnostic_case_ids": diagnostic_ids}
     atomic_json(run / "protocol.json", protocol)
     if not resume:
         shutil.copy2(Path(__file__), run / "implementation.py")
@@ -2603,7 +2657,8 @@ def train_command(args):
                 "acquisition_stats": stats, "manifest_fingerprint": manifest["fingerprint"],
                 "split_fingerprint": split["fingerprint"], "target": protocol["target"],
                 "threshold": args.threshold, "threshold_source": protocol["threshold_source"],
-                "metadata_control": args.metadata_control, "overfit_cases": args.overfit_cases,
+                "metadata_control": args.metadata_control, "overfit_cases": diagnostic_count,
+                "diagnostic_case_ids": diagnostic_ids,
                 "normalization_version": normalization_version, "implementation_sha256": implementation_sha256,
                 "hard_negative_index_fingerprint": hard_fingerprint,
                 "cohort_patient_ids": sorted({r["patient_id"] for r in manifest["records"]}),
@@ -2693,7 +2748,7 @@ def train_command(args):
                 torch.cuda.synchronize(device)
             epoch_seconds = time.perf_counter() - started
             peak = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else None
-            row = {"epoch": epoch + 1, "global_step": global_step,
+            row = {"epoch": epoch + 1, "global_step": global_step, "metric_partition": metric_partition,
                    **{k: sums[k] / args.steps_per_epoch for k in
                       ("loss", "dice_loss", "bce_loss", "aux1_loss", "aux2_loss", "boundary_loss")},
                    "learning_rate": optimizer.param_groups[0]["lr"],
@@ -2716,13 +2771,16 @@ def train_command(args):
             improved = False
             if (epoch + 1) % args.val_every == 0 or epoch + 1 == args.max_epochs:
                 val_started = time.perf_counter()
-                LOGGER.info("Full-volume validation (%d cases)", len(validation_records))
+                LOGGER.info("Full-volume %s metrics (%d cases)", metric_partition, len(validation_records))
                 val_rows = evaluate_records(model, validation_records, base, stats, patch, args.overlap,
                     args.threshold, args.surface_tolerance_mm, device, precision, output=None,
                     metadata_control=args.metadata_control, accumulator_dir=args.accumulator_dir,
                     postprocessing=postprocessing_recipe(getattr(args, "val_postprocessing", "none"),
                                                          getattr(args, "val_min_volume_ml", 0.)))
                 summary = bootstrap_summary(val_rows, args.seed, repeats=200)
+                if diagnostic_count:
+                    summary.update({"partition": metric_partition,
+                                    "scope": "memorization of training patients, not generalization"})
                 validation_dir = run / "validation" / f"epoch_{epoch + 1:04d}"
                 atomic_json(validation_dir / "patient_metrics.json", val_rows)
                 write_csv(validation_dir / "patient_metrics.csv", val_rows)
@@ -2783,7 +2841,7 @@ def train_command(args):
                                          "resume_policy": "last complete epoch; unfinished epoch replays"})
         raise
     report_inputs = [run]
-    if args.overfit_cases:
+    if diagnostic_count:
         # Real training-case memorization audit, including original-grid and
         # axial/coronal/sagittal overlays. Never substitute validation patients.
         diagnostic_model, diagnostic_checkpoint = load_inference_model(run / "checkpoints" / "best.pt", device)
@@ -3040,6 +3098,12 @@ def recorded_metrics(root):
         candidates = sorted((root / "validation").glob("epoch_*/patient_metrics.json"))
         path = candidates[-1] if candidates else path
         scope = "latest complete-volume development validation; not necessarily the best checkpoint"
+    protocol_file = root / "protocol.json"
+    if protocol_file.exists():
+        protocol = load_json(protocol_file)
+        if protocol.get("partition") == "train-diagnostic" or protocol.get("overfit_cases"):
+            prefix = "latest" if "latest" in scope else "recorded"
+            scope = prefix + " training-case memorization diagnostic; NOT validation or generalization"
     return (load_json(path) if path.exists() else []), path, scope
 
 
@@ -4431,7 +4495,11 @@ def add_train_arguments(parser):
     parser.add_argument("--surface-tolerance-mm", type=float, default=2.)
     parser.add_argument("--accumulator-dir", help="Optional scratch disk for CPU sliding-window accumulation arrays.")
     parser.add_argument("--resume", help="Original run/checkpoints/last.pt; scientific settings are restored and validated.")
-    parser.add_argument("--overfit-cases", type=int, default=0, choices=(0, 1, 2), help="Actual TRAINING-case diagnostic; not generalization.")
+    diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument("--overfit-cases", type=int, default=0, choices=(0, 1, 2),
+                            help="Diagnose memorization on the first one or two TRAINING cases.")
+    diagnostic.add_argument("--overfit-case-id", nargs="+", metavar="CASE_ID",
+                            help="Diagnose memorization on one or two exact TRAINING case IDs (no augmentation).")
     add_figure_arguments(parser)
 
 
