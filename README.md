@@ -76,6 +76,8 @@ To test whether local CT texture helps with small tumours, see the [entropy expe
 
 For the next accuracy comparison, see the [performance plan](docs/PERFORMANCE_PLAN.md): a training-case diagnostic and a native-CT nnU-Net v2 candidate evaluated on the same whole validation scans.
 
+For the pilot's high false-positive volume, see the [hard-background loss experiment](docs/HARD_BACKGROUND_EXPERIMENT.md). This optional training objective keeps the existing inference path and needs a matched validation run before adoption.
+
 <details>
 <summary>Train the medium model with a prepared manifest and split</summary>
 

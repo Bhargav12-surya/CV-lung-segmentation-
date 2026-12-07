@@ -1757,7 +1757,49 @@ def validate_loss_parameters(loss_type, alpha, beta, gamma):
         raise UserError("Tversky alpha, beta, and focal gamma must be finite and positive.")
 
 
-def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3):
+def validate_hard_background_bce(loss_type, mix, top_fraction):
+    if not math.isfinite(mix) or not 0 <= mix <= 1:
+        raise UserError("--hard-background-bce-mix must be finite and in [0,1].")
+    if not math.isfinite(top_fraction) or not 0 < top_fraction <= 1:
+        raise UserError("--hard-background-top-fraction must be finite and in (0,1].")
+    if mix and loss_type != "dice_bce":
+        raise UserError("Hard-background BCE requires --loss dice_bce.")
+
+
+def blend_hard_background_bce(voxel_bce, target, dense_bce, mix, top_fraction, exclude=None):
+    """Reweight eligible background BCE only; keep positive/excluded gradients.
+
+    Per crop: replace a fraction of the dense eligible background contribution
+    with that same fraction of the mean over its highest-loss voxels. Weight
+    this mean by eligible voxels / all voxels as in dense BCE.
+    """
+    if not mix or top_fraction == 1:
+        return dense_bce
+    eligible = target == 0
+    if exclude is not None:
+        if exclude.shape != target.shape:
+            raise UserError("Hard-background exclusion and target grids disagree.")
+        eligible = eligible & (exclude == 0)
+    flat_loss, eligible = voxel_bce.flatten(1), eligible.flatten(1)
+    voxels = flat_loss.shape[1]
+    with torch.no_grad():
+        count = eligible.sum(dim=1)
+        take = (count.to(torch.float64) * top_fraction).ceil().long().clamp_min(1)
+        # A fixed upper bound and tensor ranks avoid a device sync to count
+        # eligible negatives. Masked entries never enter the picked loss.
+        max_take = max(1, math.ceil(voxels * top_fraction))
+        indices = torch.topk(flat_loss.detach().masked_fill(~eligible, -math.inf),
+                             max_take, dim=1).indices
+        ranks = torch.arange(max_take, device=flat_loss.device)
+        selected = (ranks[None, :] < take[:, None]) & eligible.gather(1, indices)
+    hard_mean = flat_loss.gather(1, indices).masked_fill(~selected, 0.).sum(dim=1) / take
+    dense_background = flat_loss.masked_fill(~eligible, 0.).sum(dim=1)
+    return dense_bce + (mix / voxels) * (count * hard_mean - dense_background)
+
+
+def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3,
+                      hard_background_bce_mix=0., hard_background_top_fraction=.1,
+                      hard_background_exclude=None):
     """Per-example loss; bce_tversky retains dense supervision on empty patches.
 
     bce_tversky is mean BCE + (1 - TI), without a focal exponent. Alpha weights
@@ -1765,6 +1807,7 @@ def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3,
     unchanged, including their original focal exponent convention.
     """
     validate_loss_parameters(loss_type, alpha, beta, gamma)
+    validate_hard_background_bce(loss_type, hard_background_bce_mix, hard_background_top_fraction)
     logits, target = logits.float(), target.float()
     if logits.shape != target.shape:
         raise UserError(f"Loss grids disagree: {logits.shape} versus {target.shape}")
@@ -1773,7 +1816,11 @@ def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3,
     eps = 1e-5
     dice = 1 - (2 * (probability * target).sum(axes) + eps) / (
         probability.sum(axes) + target.sum(axes) + eps)
-    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none").mean(axes)
+    voxel_bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    bce = voxel_bce.mean(axes)
+    if hard_background_bce_mix:
+        bce = blend_hard_background_bce(voxel_bce, target, bce, hard_background_bce_mix,
+                                       hard_background_top_fraction, hard_background_exclude)
 
     tp = (probability * target).sum(axes)
     fp = (probability * (1.0 - target)).sum(axes)
@@ -1793,8 +1840,13 @@ def segmentation_loss(logits, target, loss_type="dice_bce", alpha=0.7, beta=0.3,
     return main, dice.mean(), bce.mean()
 
 
-def total_loss(output, target, band, lambda_ds=1., lambda_boundary=.1, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3):
-    main, dice, bce = segmentation_loss(output["logits"], target, loss_type=loss_type, alpha=alpha, beta=beta, gamma=gamma)
+def total_loss(output, target, band, lambda_ds=1., lambda_boundary=.1, loss_type="dice_bce",
+               alpha=0.7, beta=0.3, gamma=4/3, hard_background_bce_mix=0.,
+               hard_background_top_fraction=.1):
+    main, dice, bce = segmentation_loss(
+        output["logits"], target, loss_type=loss_type, alpha=alpha, beta=beta, gamma=gamma,
+        hard_background_bce_mix=hard_background_bce_mix,
+        hard_background_top_fraction=hard_background_top_fraction, hard_background_exclude=band)
     zero = main.new_zeros(())
     aux1 = aux2 = boundary = zero
     if "aux1" in output:
@@ -2326,7 +2378,8 @@ def model_config_from_args(args, preset):
 
 
 def preflight_model(config, patch, batch_size, device, precision, lambda_ds, lambda_boundary,
-                    real_batch=None, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3):
+                    real_batch=None, loss_type="dice_bce", alpha=0.7, beta=0.3, gamma=4/3,
+                    hard_background_bce_mix=0., hard_background_top_fraction=.1):
     """Two full backward/AdamW steps, with real training patches when available."""
     started = time.perf_counter()
     if device.type == "cuda":
@@ -2350,7 +2403,9 @@ def preflight_model(config, patch, batch_size, device, precision, lambda_ds, lam
             with autocast_context(device, precision):
                 output = model(image, q, True)
                 loss, _ = total_loss(output, target, band, lambda_ds, lambda_boundary,
-                                     loss_type=loss_type, alpha=alpha, beta=beta, gamma=gamma)
+                                     loss_type=loss_type, alpha=alpha, beta=beta, gamma=gamma,
+                                     hard_background_bce_mix=hard_background_bce_mix,
+                                     hard_background_top_fraction=hard_background_top_fraction)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 12.)
@@ -2433,6 +2488,9 @@ def validate_train_args(args):
     validate_entropy_sampling(getattr(args, "small_tumor_entropy_probability", 0.), args.foreground_probability)
     validate_loss_parameters(getattr(args, "loss", "dice_bce"), getattr(args, "loss_alpha", .7),
                              getattr(args, "loss_beta", .3), getattr(args, "loss_gamma", 4/3))
+    validate_hard_background_bce(getattr(args, "loss", "dice_bce"),
+                                 getattr(args, "hard_background_bce_mix", 0.),
+                                 getattr(args, "hard_background_top_fraction", .1))
     if getattr(args, "preflight_only", False) and args.resume:
         raise UserError("Preflight-only is a new allocation diagnostic; do not combine it with --resume.")
     if args.lr <= 0 or args.weight_decay < 0 or args.lambda_ds < 0 or args.lambda_boundary < 0:
@@ -2488,13 +2546,14 @@ def train_command(args):
             raise UserError("Resume data/split fingerprint mismatch. Start a separately labeled new run.")
         if run != Path(resume["run_path"]).resolve():
             raise UserError("Resume must use the original --run directory (move the whole run only with care).")
-        # Missing fields in legacy checkpoints mean old sampling, never the
-        # current CLI's new settings. Explicit recipe changes require a new run.
+        # Missing fields in legacy checkpoints keep old recipes. Explicit
+        # sampling or objective changes require a new run.
         for key, default in (("anatomical_background_probability", 0.), ("hard_negative_probability", 0.),
                              ("hard_negative_index", None), ("preflight_only", False),
                              ("small_tumor_probability", 0.), ("small_tumor_max_ml", 5.),
                              ("foreground_jitter_fraction", 0.), ("small_tumor_entropy_probability", 0.),
-                             ("overfit_cases", 0), ("overfit_case_id", None)):
+                             ("overfit_cases", 0), ("overfit_case_id", None),
+                             ("hard_background_bce_mix", 0.), ("hard_background_top_fraction", .1)):
             if key not in resume["train_args"]:
                 flag = "--" + key.replace("_", "-")
                 if flag in args._provided and getattr(args, key) != default:
@@ -2510,6 +2569,10 @@ def train_command(args):
                 raise UserError(f"Resume cannot change {flag}. Saved value: {value!r}; start a new run.")
             setattr(args, key, value)
     validate_train_args(args)
+    hard_background_loss = {
+        "hard_background_bce_mix": getattr(args, "hard_background_bce_mix", 0.),
+        "hard_background_top_fraction": getattr(args, "hard_background_top_fraction", .1),
+    }
     device = select_device(args.device)
     precision = resolve_precision(device, resume["precision"] if resume else args.precision)
     seed_everything(args.seed, args.deterministic)
@@ -2573,7 +2636,7 @@ def train_command(args):
                                              loss_type=getattr(args, "loss", "dice_bce"),
                                              alpha=getattr(args, "loss_alpha", .7),
                                              beta=getattr(args, "loss_beta", .3),
-                                             gamma=getattr(args, "loss_gamma", 4/3))
+                                             gamma=getattr(args, "loss_gamma", 4/3), **hard_background_loss)
                 else:
                     result = {"status": "not_run", "reason": "--preflight not selected; fit is unverified"}
                 result["preset"] = preset
@@ -2722,7 +2785,7 @@ def train_command(args):
                                              loss_type=getattr(args, "loss", "dice_bce"),
                                              alpha=getattr(args, "loss_alpha", 0.7),
                                              beta=getattr(args, "loss_beta", 0.3),
-                                             gamma=getattr(args, "loss_gamma", 4/3))
+                                             gamma=getattr(args, "loss_gamma", 4/3), **hard_background_loss)
                 scaler.scale(loss / group_size).backward()
                 for key, value in parts.items():
                     sums[key] += value
@@ -4483,6 +4546,10 @@ def add_train_arguments(parser):
     parser.add_argument("--loss-alpha", type=float, default=0.7, help="Tversky false-positive penalty parameter.")
     parser.add_argument("--loss-beta", type=float, default=0.3, help="Tversky false-negative penalty parameter.")
     parser.add_argument("--loss-gamma", type=float, default=1.3333333333333333, help="Focal Tversky exponent gamma.")
+    parser.add_argument("--hard-background-bce-mix", type=float, default=0.,
+                        help="Optional main-head BCE reweighting for high-loss background outside the boundary band (0 disables).")
+    parser.add_argument("--hard-background-top-fraction", type=float, default=.1,
+                        help="Top fraction of eligible background to focus on per crop, in (0,1].")
     parser.add_argument("--no-augmentation", action="store_true")
     parser.add_argument("--val-every", type=int, default=5)
     parser.add_argument("--early-stopping-checks", type=int, default=0, help="0 disables; count validation checks, not epochs.")
