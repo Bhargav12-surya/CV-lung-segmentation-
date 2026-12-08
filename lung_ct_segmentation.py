@@ -1027,6 +1027,32 @@ def validate_entropy_sampling(probability, foreground_probability):
         raise UserError("Small-tumor entropy guidance requires positive foreground sampling.")
 
 
+def validate_foreground_grid_training(probability, overlap, jitter, foreground_probability):
+    if not math.isfinite(probability) or not 0 <= probability <= 1:
+        raise UserError("--foreground-grid-probability must be finite and in [0,1].")
+    if probability and (not math.isfinite(overlap) or not 0 <= overlap < 1):
+        raise UserError("Foreground grid training needs --overlap in [0,1).")
+    if probability and (jitter or not foreground_probability):
+        raise UserError("Foreground grid training needs positive foreground sampling and zero foreground jitter.")
+
+
+def inference_aligned_foreground_start(center, volume_shape, patch, overlap):
+    """Return a real inference window that contains the anchor near its centre."""
+    if not (len(center) == len(volume_shape) == len(patch) == 3):
+        raise UserError("Foreground grid placement requires three spatial axes.")
+    result = []
+    for coordinate, length, width in zip(center, volume_shape, patch):
+        if not 0 <= coordinate < length:
+            raise UserError("The foreground anchor must be within the image grid.")
+        starts = window_starts(length, width, overlap)
+        # The window lattice covers the volume. Among containing windows,
+        # proximity to the centre maximizes the per-axis Gaussian importance.
+        best = min((s for s in starts if s <= coordinate < s + width),
+                   key=lambda s: (abs(2 * (coordinate - s) - (width - 1)), s))
+        result.append(best)
+    return tuple(result)
+
+
 class PatchDataset(Dataset):
     """Bounded per-worker memmap LRU, deterministic (seed,epoch,sample) randomness.
 
@@ -1037,7 +1063,8 @@ class PatchDataset(Dataset):
                  foreground_probability=.5, augment=True, max_open_cases=2, metadata_control="normal",
                  anatomical_background_probability=0., hard_negative_probability=0., hard_negatives=None,
                  small_tumor_probability=0., small_tumor_max_ml=5., foreground_jitter_fraction=0.,
-                 small_tumor_entropy_probability=0.):
+                 small_tumor_entropy_probability=0., foreground_grid_probability=0.,
+                 foreground_grid_overlap=.5):
         self.records, self.base, self.stats = records, str(base), stats
         self.patch, self.channels, self.samples = tuple(patch), channels, samples
         self.seed, self.epoch, self.foreground_probability = seed, epoch, foreground_probability
@@ -1050,6 +1077,8 @@ class PatchDataset(Dataset):
         self.small_tumor_max_ml = small_tumor_max_ml
         self.foreground_jitter_fraction = foreground_jitter_fraction
         self.small_tumor_entropy_probability = small_tumor_entropy_probability
+        self.foreground_grid_probability = foreground_grid_probability
+        self.foreground_grid_overlap = foreground_grid_overlap
         probabilities = (foreground_probability, anatomical_background_probability, hard_negative_probability)
         if any(not math.isfinite(p) or p < 0 for p in probabilities) or sum(probabilities) > 1 + 1e-9:
             raise UserError("Sampling probabilities must be finite, nonnegative, and sum to at most one.")
@@ -1060,6 +1089,8 @@ class PatchDataset(Dataset):
         if not math.isfinite(foreground_jitter_fraction) or not 0 <= foreground_jitter_fraction < .5:
             raise UserError("Foreground jitter fraction must be finite and in [0,0.5).")
         validate_entropy_sampling(small_tumor_entropy_probability, foreground_probability)
+        validate_foreground_grid_training(foreground_grid_probability, foreground_grid_overlap,
+                                          foreground_jitter_fraction, foreground_probability)
         # The caller supplies its training records. Group duplicate series before
         # stratification, so acquiring more series cannot increase patient weight.
         # A patient is small only when ALL positive reference volumes are small.
@@ -1091,6 +1122,13 @@ class PatchDataset(Dataset):
         if small_tumor_probability and not self._non_small_patient_groups:
             LOGGER.warning("All positive training patients are small: requested non-small foreground "
                            "draws will use the small stratum and log a sampling fallback.")
+        elif small_tumor_probability and epoch == 0:
+            patients = len(self._small_patient_groups) + len(self._non_small_patient_groups)
+            share = len(self._small_patient_groups) / patients
+            if small_tumor_probability <= share:
+                LOGGER.warning("Small-tumor foreground target share %.1f%% does not exceed the "
+                               "uniform-positive-patient share %.1f%%. This is not oversampling.",
+                               100 * small_tumor_probability, 100 * share)
         self._open = OrderedDict()
         self._q = []
         self._entropy_radii = {}
@@ -1209,6 +1247,16 @@ class PatchDataset(Dataset):
                 entropy_changed = not np.array_equal(chosen, center)
                 center = chosen
         start = center - np.asarray(self.patch) // 2
+        grid_sample = False
+        if kind == "foreground" and self.foreground_grid_probability:
+            # Match patch coordinates to full-volume inference without consuming
+            # the case, crop-anchor or augmentation RNG stream.
+            grid_rng = np.random.default_rng(np.random.SeedSequence(
+                [int(self.seed), int(self.epoch), int(index), 0x46475244]))
+            if grid_rng.random() < self.foreground_grid_probability:
+                start = np.asarray(inference_aligned_foreground_start(
+                    center, a["hu"].shape, self.patch, self.foreground_grid_overlap))
+                grid_sample = True
         if kind == "foreground" and self.foreground_jitter_fraction:
             # Move the crop, not the image/label pair. Clipped bounds retain the
             # selected tumor voxel even for even/odd or one-voxel patch axes.
@@ -1239,7 +1287,7 @@ class PatchDataset(Dataset):
                 "small_tumor_sample": kind == "foreground" and self.records[selected].get("patient_id") in self._small_patient_ids,
                 "small_tumor_stratum_fallback": stratum_fallback,
                 "entropy_guidance_attempted": entropy_attempted,
-                "entropy_guidance_changed": entropy_changed}
+                "entropy_guidance_changed": entropy_changed, "foreground_grid_sample": grid_sample}
 
     def background_center(self, arrays, candidates, rng):
         """Try bounded training-background centres; never silently promise negatives."""
@@ -2486,6 +2534,8 @@ def validate_train_args(args):
     if not math.isfinite(jitter) or not 0 <= jitter < .5:
         raise UserError("--foreground-jitter-fraction must be finite and in [0, 0.5).")
     validate_entropy_sampling(getattr(args, "small_tumor_entropy_probability", 0.), args.foreground_probability)
+    validate_foreground_grid_training(getattr(args, "foreground_grid_probability", 0.),
+                                      getattr(args, "overlap", .5), jitter, args.foreground_probability)
     validate_loss_parameters(getattr(args, "loss", "dice_bce"), getattr(args, "loss_alpha", .7),
                              getattr(args, "loss_beta", .3), getattr(args, "loss_gamma", 4/3))
     validate_hard_background_bce(getattr(args, "loss", "dice_bce"),
@@ -2552,6 +2602,7 @@ def train_command(args):
                              ("hard_negative_index", None), ("preflight_only", False),
                              ("small_tumor_probability", 0.), ("small_tumor_max_ml", 5.),
                              ("foreground_jitter_fraction", 0.), ("small_tumor_entropy_probability", 0.),
+                             ("foreground_grid_probability", 0.),
                              ("overfit_cases", 0), ("overfit_case_id", None),
                              ("hard_background_bce_mix", 0.), ("hard_background_top_fraction", .1)):
             if key not in resume["train_args"]:
@@ -2624,7 +2675,9 @@ def train_command(args):
                         small_tumor_probability=getattr(args, "small_tumor_probability", 0.),
                         small_tumor_max_ml=getattr(args, "small_tumor_max_ml", 5.),
                         foreground_jitter_fraction=getattr(args, "foreground_jitter_fraction", 0.),
-                        small_tumor_entropy_probability=getattr(args, "small_tumor_entropy_probability", 0.))
+                        small_tumor_entropy_probability=getattr(args, "small_tumor_entropy_probability", 0.),
+                        foreground_grid_probability=getattr(args, "foreground_grid_probability", 0.),
+                        foreground_grid_overlap=args.overlap)
                     try:
                         probe_items = [probe_data[i] for i in range(args.batch_size)]
                         real_batch = {key: torch.stack([r[key] for r in probe_items])
@@ -2740,7 +2793,9 @@ def train_command(args):
                                    small_tumor_probability=getattr(args, "small_tumor_probability", 0.),
                                    small_tumor_max_ml=getattr(args, "small_tumor_max_ml", 5.),
                                    foreground_jitter_fraction=getattr(args, "foreground_jitter_fraction", 0.),
-                                   small_tumor_entropy_probability=getattr(args, "small_tumor_entropy_probability", 0.))
+                                   small_tumor_entropy_probability=getattr(args, "small_tumor_entropy_probability", 0.),
+                                   foreground_grid_probability=getattr(args, "foreground_grid_probability", 0.),
+                                   foreground_grid_overlap=args.overlap)
             loader_options = {"batch_size": args.batch_size, "num_workers": args.workers,
                               "pin_memory": device.type == "cuda", "shuffle": False, "drop_last": False,
                               "worker_init_fn": seed_worker,
@@ -2755,6 +2810,7 @@ def train_command(args):
             patient_patch_counts = Counter()
             small_tumor_draws = small_tumor_positive_patches = small_tumor_stratum_fallbacks = 0
             entropy_guidance_attempts = entropy_guidance_changes = 0
+            foreground_grid_patches = 0
             gradient_norms, skipped_updates = [], 0
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -2773,6 +2829,7 @@ def train_command(args):
                     small_tumor_stratum_fallbacks += int(batch["small_tumor_stratum_fallback"].sum().item())
                 entropy_guidance_attempts += int(batch["entropy_guidance_attempted"].sum().item())
                 entropy_guidance_changes += int(batch["entropy_guidance_changed"].sum().item())
+                foreground_grid_patches += int(batch["foreground_grid_sample"].sum().item())
                 image = batch["image"].to(device, non_blocking=device.type == "cuda")
                 target = batch["mask"].to(device, non_blocking=device.type == "cuda")
                 band = batch["boundary"].to(device, non_blocking=device.type == "cuda")
@@ -2827,6 +2884,7 @@ def train_command(args):
                    "small_tumor_stratum_fallbacks": small_tumor_stratum_fallbacks,
                    "entropy_guidance_attempts": entropy_guidance_attempts,
                    "entropy_guidance_changes": entropy_guidance_changes,
+                   "foreground_grid_patches": foreground_grid_patches,
                    "skipped_optimizer_updates": skipped_updates, "validation_dice": None,
                    "validation_hd95_mm_finite_only": None, "validation_surface_dice": None,
                    "validation_seconds": None, "validation_failures": None, "validation_complete_misses": None,
@@ -2884,6 +2942,7 @@ def train_command(args):
                 "small_tumor_stratum_fallbacks": small_tumor_stratum_fallbacks,
                 "entropy_guidance_attempts": entropy_guidance_attempts,
                 "entropy_guidance_changes": entropy_guidance_changes,
+                "foreground_grid_patches": foreground_grid_patches,
                 "patient_patch_counts": dict(patient_patch_counts),
                 "scope": "training patches after augmentation, not full-volume performance"})
             LOGGER.info("Epoch %d complete: loss %.4f, validation Dice %s", epoch + 1, row["loss"], row["validation_dice"])
@@ -4535,6 +4594,9 @@ def add_train_arguments(parser):
                         help="Chance of preferring local CT texture entropy for a small-tumor foreground crop; 0 disables.")
     parser.add_argument("--foreground-jitter-fraction", type=float, default=0.,
                         help="Random foreground crop-centre offset as a fraction of patch size, in [0,0.5); selected tumour voxel stays in the crop.")
+    parser.add_argument("--foreground-grid-probability", type=float, default=0.,
+                        help="Use the closest containing inference-grid window for this share of foreground crops; "
+                             "keeps the tumour anchor, uses --overlap, and cannot be combined with foreground jitter.")
     parser.add_argument("--anatomical-background-probability", type=float, default=0.,
                         help="Training tumour-free patches centred on lung-like HU; remainder is uniform sampling.")
     parser.add_argument("--hard-negative-probability", type=float, default=0.)

@@ -78,6 +78,8 @@ For the next accuracy comparison, see the [performance plan](docs/PERFORMANCE_PL
 
 For the pilot's high false-positive volume, see the [hard-background loss experiment](docs/HARD_BACKGROUND_EXPERIMENT.md). This optional training objective keeps the existing inference path and needs a matched validation run before adoption.
 
+For the missed-tumour diagnosis and the optional inference-grid-aligned training sampler, see [localization repair](docs/LOCALIZATION_REPAIR.md).
+
 <details>
 <summary>Train the medium model with a prepared manifest and split</summary>
 
