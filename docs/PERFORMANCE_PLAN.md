@@ -123,6 +123,80 @@ It reports per-patient and aggregate Dice, recall, completely missed targets
 <20 mL subgroup. Its report is validation-only and does not authenticate the
 weight file from the masks; retain the nnU-Net plans, logs and final checkpoint.
 
+### A matched three-slice alternative to full 3D
+
+The 50-epoch native 2D baseline reached **0.5206 mean Dice** on the locked 83
+validation scans and missed seven. Lowering the threshold to 0.20 recovered
+none of those seven. First consider a single native `3d_fullres` pilot if its
+time and memory fit your budget. A one-batch synthetic check fit the default
+saved plan, but full training has not been measured.
+
+For a closer comparison to 2D, `scripts/nnunet_slice_context.py` enables a
+separate **2.5D** experiment. The model uses native CT from the centre slice and two
+views sampled 3 mm to either side along the native slice axis. It still
+predicts every centre slice, with no annotation, box, or known tumour slice
+at inference. The exporter reuses the existing CT export, verifies the
+training masks, and keeps the original split, planar patch, batch size and
+training-only CT normalization. It excludes validation masks and the test
+set. The extra channels need disk space; they do not require redownloading
+the dataset. Use the context checkpoint only with three-channel inputs. On
+the RTX 5050, a synthetic batch with the 512×512 patch, batch size 12 and
+three channels reserved 6.66 GiB. That is similar to the tested 3D plan, so
+this is an alternative in context and convolution cost, not a measured
+VRAM or end-to-end runtime saving.
+
+An [adjacent-slice lung CT study](https://publications.eai.eu/index.php/phat/article/view/10388)
+supports testing this idea. Its results used a different architecture,
+cohort and crop protocol. The exporter does not reproduce that experiment
+or establish any Dice improvement here.
+
+```powershell
+Set-Location D:\CV
+$projectPython = ".\.venv-gpu\Scripts\python.exe"
+$env:nnUNet_raw = "D:\CV\outputs\nnunet\raw"
+$env:nnUNet_preprocessed = "D:\CV\outputs\nnunet\preprocessed"
+$env:nnUNet_results = "D:\CV\outputs\nnunet\results"
+$contextDataset = Join-Path $env:nnUNet_raw "Dataset502_NSCLCContext"
+
+& $projectPython scripts/nnunet_slice_context.py `
+  --manifest prepared/nsclc/manifest.json --splits splits/main.json `
+  --source-dataset (Join-Path $env:nnUNet_raw "Dataset501_NSCLCTumour") `
+  --dataset $contextDataset --preprocessed-root $env:nnUNet_preprocessed
+if ($LASTEXITCODE -ne 0) { throw "Context export failed. Stop here." }
+
+# Preprocess with the matched plans already written by the exporter.
+# Do not use plan_and_preprocess on 502: that would refit the recipe.
+& .\.venv-nnunet\Scripts\nnUNetv2_preprocess.exe -d 502 -c 2d -np 1 -plans_name nnUNetPlans
+```
+
+Only after preprocessing succeeds, use the same 50-epoch trainer. Compare the
+final checkpoint, not the in-training pseudo Dice. Do not launch this and the
+full 3D pilot at the same time.
+
+```powershell
+$env:nnUNet_n_proc_DA = "2"
+& .\.venv-nnunet\Scripts\nnUNetv2_train.exe 502 2d all -tr nnUNetTrainer_50epochs -device cuda
+if ($LASTEXITCODE -ne 0) { throw "Context training failed. Stop here." }
+
+& .\.venv-nnunet\Scripts\nnUNetv2_predict.exe `
+  -i (Join-Path $contextDataset "imagesTs") -o outputs/nnunet/val_context_50ep `
+  -d 502 -c 2d -f all -tr nnUNetTrainer_50epochs -chk checkpoint_final.pth -device cuda -npp 1 -nps 1
+if ($LASTEXITCODE -ne 0) { throw "Context prediction failed. Stop here." }
+
+& $projectPython scripts/nnunet_baseline.py score-validation `
+  --manifest prepared/nsclc/manifest.json --splits splits/main.json `
+  --dataset $contextDataset --predictions outputs/nnunet/val_context_50ep `
+  --output evaluations/nnunet_val_context_50ep
+```
+
+Keep the candidate only if it improves mean whole-scan Dice and reduces
+zero-overlap misses without a large false-positive increase; inspect small
+tumour recall separately. Do not extend a failed experiment or tune on the
+test set. An organ-supervision experiment is another option: [BackSplit](https://arxiv.org/html/2511.19394v1#S4.T1)
+motivates it, but manual organ contours are incomplete here. A future
+implementation needs coverage-aware loss/sampling, not labels that turn
+unannotated anatomy into background.
+
 ## 4. Decide from comparable validation results
 
 Use the same whole scans, physical grids, and metrics for MSF-HSAT and nnU-Net.

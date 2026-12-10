@@ -76,6 +76,8 @@ To test whether local CT texture helps with small tumours, see the [entropy expe
 
 For the next accuracy comparison, see the [performance plan](docs/PERFORMANCE_PLAN.md): a training-case diagnostic and a native-CT nnU-Net v2 candidate evaluated on the same whole validation scans.
 
+To test whether neighbouring slices help without changing the 2D patch or tumour labels, see the [matched three-slice candidate](docs/PERFORMANCE_PLAN.md#a-matched-three-slice-alternative-to-full-3d).
+
 For the pilot's high false-positive volume, see the [hard-background loss experiment](docs/HARD_BACKGROUND_EXPERIMENT.md). This optional training objective keeps the existing inference path and needs a matched validation run before adoption.
 
 For the missed-tumour diagnosis and the optional inference-grid-aligned training sampler, see [localization repair](docs/LOCALIZATION_REPAIR.md).
